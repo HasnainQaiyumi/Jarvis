@@ -1,0 +1,44 @@
+import Foundation
+
+/// The owner's voiceprint. A filter against other people's voices, not a security lock:
+/// a good recording could pass, which is why private screens also need Face ID.
+public struct VoiceGate: Codable, Sendable, Equatable {
+    public let print: [Float]
+    public var threshold: Float
+
+    public enum EnrolError: Error, Equatable { case needMoreSamples, inconsistentSamples }
+
+    /// Builds the voiceprint and sets the pass mark from how much the owner's own samples vary.
+    public init(samples: [[Float]]) throws {
+        let units = samples.compactMap(Self.unit)
+        guard units.count >= 4, Set(units.map(\.count)).count == 1 else { throw EnrolError.needMoreSamples }
+        // Score each sample against the others, so no sample vouches for itself.
+        let scores = units.indices.map { i in
+            Self.cosine(units[i], Self.mean(units.enumerated().filter { $0.offset != i }.map(\.element)))
+        }
+        guard let worst = scores.min(), worst > 0.3 else { throw EnrolError.inconsistentSamples }
+        print = Self.unit(Self.mean(units)) ?? []
+        threshold = min(0.65, max(0.4, worst - 0.1))
+    }
+
+    public func score(_ embedding: [Float]) -> Float {
+        guard embedding.count == print.count, let u = Self.unit(embedding) else { return -1 }
+        return Self.cosine(u, print)
+    }
+
+    public func isOwner(_ embedding: [Float]) -> Bool { score(embedding) >= threshold }
+
+    static func unit(_ v: [Float]) -> [Float]? {
+        let n = v.reduce(0) { $0 + $1 * $1 }.squareRoot()
+        guard n.isFinite, n > 1e-6 else { return nil }
+        return v.map { $0 / n }
+    }
+    static func mean(_ vs: [[Float]]) -> [Float] {
+        guard let first = vs.first else { return [] }
+        return first.indices.map { i in vs.reduce(0) { $0 + $1[i] } / Float(vs.count) }
+    }
+    static func cosine(_ a: [Float], _ b: [Float]) -> Float {
+        guard let a = unit(a), let b = unit(b), a.count == b.count else { return -1 }
+        return zip(a, b).reduce(0) { $0 + $1.0 * $1.1 }
+    }
+}

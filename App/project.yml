@@ -1,0 +1,36 @@
+name: Alden
+options:
+  bundleIdPrefix: com.personal
+  deploymentTarget: { iOS: "26.0" }
+packages:
+  Core: { path: ../Core }
+  FluidAudio: { url: https://github.com/FluidInference/FluidAudio, exactVersion: 0.18.8 }
+targets:
+  Alden:
+    type: application
+    platform: iOS
+    sources: [Sources, Resources]
+    dependencies:
+      - package: Core
+      - package: FluidAudio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.personal.alden
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Alden
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: { UIColorName: "" }
+        UIUserInterfaceStyle: Dark
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: Alden listens for your voice. Sound is processed on this iPhone and never stored.
+        NSSpeechRecognitionUsageDescription: Alden turns your speech into text on this iPhone.
+        NSFaceIDUsageDescription: Face ID keeps your memories private.

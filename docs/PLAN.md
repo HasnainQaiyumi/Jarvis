@@ -1,6 +1,6 @@
 # Personal voice assistant for iPhone: draft plan
 
-Status: DRAFT, waiting for owner approval. No app code exists yet.
+Status: approved. Version 0.1 is being built.
 
 **Goal:** a private, voice-first assistant on one iPhone 17 Pro Max that knows its owner, remembers
 conversations and people, works offline, does money maths, and ignores other people's voices.
@@ -13,7 +13,7 @@ character, the actor's voice or the film's interface.
 
 | # | Feature | How | Offline? |
 |---|---|---|---|
-| 1 | Talk and listen | Apple `SpeechAnalyzer` for hearing; Kokoro British voice via FluidAudio for speaking | Yes |
+| 1 | Talk and listen | Apple `SpeechAnalyzer` for hearing; original blended British voices on Kokoro (Apache 2.0) via FluidAudio for speaking | Yes |
 | 2 | Only obeys the owner | Voiceprint from about 1 minute of enrolment, checked on every command | Yes |
 | 3 | Memory | Encrypted on-phone database: facts, people, past conversations; view, edit, delete | Yes |
 | 4 | Thinking | Apple's on-phone model offline; Claude online for harder questions (switchable) | Partly |
@@ -45,7 +45,7 @@ character, the actor's voice or the film's interface.
 - `Core/`: plain Swift package (memory, money maths, routing, voiceprint matching logic).
   Builds and tests on Linux, so it is checked in the cloud environment on every change.
 - `App/`: SwiftUI, audio, Face ID, Live Activity. Compiled by GitHub Actions on `xcode-27`.
-- Delivery: GitHub Actions -> TestFlight -> iPhone. Requires a paid Apple Developer membership.
+- Delivery: GitHub Actions makes an unsigned `Alden.ipa`; the owner sideloads it.
 
 ## Build order
 
@@ -64,7 +64,6 @@ Smart home, sending messages, payments, bank connections, Apple Watch, Android, 
 
 | Key | Lives in | Needed at |
 |---|---|---|
-| Apple signing and App Store Connect key | GitHub Actions secrets | Slice 1 |
 | Claude API key | iPhone Keychain, entered in the app | Slice 5 |
 
 Nothing secret goes in this repository or in cloud environment variables.

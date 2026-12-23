@@ -1,0 +1,174 @@
+import Foundation
+import Testing
+@testable import Core
+
+@Suite struct WakePhraseTests {
+    @Test(arguments: [
+        ("Alden, what's the time?", "what's the time?"), ("Hey Alden what's the time?", "what's the time?"),
+        ("Good evening, Alden.", ""), ("What's the time, Alden?", "What's the time"), ("Aldan, stop", "stop"),
+    ]) func addressed(_ s: String, _ want: String) { #expect(WakePhrase.command(in: s) == want) }
+
+    @Test(arguments: ["I was talking to Alden", "What a nice day", "", "My cousin Alden is late", "We met Alden yesterday"])
+    func ignored(_ s: String) { #expect(WakePhrase.command(in: s) == nil) }
+}
+
+@Suite struct MoneyTests {
+    // Expected values worked out separately with 50-digit decimals in Python.
+    @Test func reference() {
+        #expect(Money.cents(Money.loanPayment(principal: 300_000, yearlyRate: 5, months: 360)!) == 1610.46)
+        #expect(Money.cents(Money.loanPayment(principal: 20_000, yearlyRate: 6, months: 60)!) == 386.66)
+        #expect(Money.cents(Money.loanPayment(principal: 1_200, yearlyRate: 0, months: 12)!) == 100)
+        #expect(Money.cents(Money.savings(start: 0, monthly: 500, yearlyRate: 6, months: 120)!) == 81_939.67)
+        #expect(Money.cents(Money.savings(start: 10_000, monthly: 0, yearlyRate: 4, months: 60)!) == 12_209.97)
+        let fast = Money.payoff(principal: 300_000, yearlyRate: 5, payment: 1810.46)!
+        #expect(fast.months == 283)
+        #expect(Money.payoff(principal: 100_000, yearlyRate: 12, payment: 900) == nil)
+    }
+    @Test(arguments: [
+        ("What's 15% of 240?", "That's 36."), ("what is 7.5 percent of $1,200", "That's 90."),
+        ("20% off 85", "That's 68."), ("80 plus 25%", "That's 100."), ("What's 12 times 8.5?", "That's 102."),
+        ("100 divided by 3", "That's 33.33."), ("5 divided by 0", "You can't divide by zero, I'm afraid."),
+        ("Split 240 between 5", "That's 48 each."), ("What is 5 minus 9", "That's minus 4."),
+        ("If I save 500 a month for 10 years at 6%", "After 10 years you'd have 81,939.67, of which 21,939.67 is growth."),
+        ("Mortgage of 300k at 5% over 30 years", "The payment is 1,610.46 a month, with 279,767.35 interest in total."),
+    ]) func spoken(_ q: String, _ a: String) { #expect(MoneyQuestion.answer(q) == a) }
+
+    @Test func extraPayments() {
+        let a = MoneyQuestion.answer("Loan of 300,000 at 5% for 30 years if I pay an extra 200 a month")
+        #expect(a?.contains("The payment is 1,610.46") == true)
+        #expect(a?.contains("6 years and 5 months early") == true)
+    }
+    @Test(arguments: ["I need a loan", "Who is my 5 a.m. alarm for?", "I saved 3 kittens", "Tell me about the 2 brothers"])
+    func notMoney(_ q: String) { #expect(MoneyQuestion.answer(q) == nil) }
+}
+
+@Suite struct MemoryTests {
+    func fresh() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) }
+
+    @Test func survivesRestart() throws {
+        let f = fresh()
+        try Memory(file: f).add(Note(kind: .fact, text: "The car is parked on level 3"))
+        let again = try Memory(file: f)
+        #expect(again.search("where did I park the car").first?.text == "The car is parked on level 3")
+    }
+    @Test func survivesCrashMidWrite() throws {
+        let f = fresh()
+        try Memory(file: f).add(Note(kind: .fact, text: "one apple"))
+        let h = try FileHandle(forWritingTo: f); try h.seekToEnd(); try h.write(contentsOf: Data(#"{"id":"broken"#.utf8)); try h.close()
+        let m = try Memory(file: f)
+        try m.add(Note(kind: .fact, text: "two pears"))
+        #expect(try Memory(file: f).notes.map(\.text) == ["one apple", "two pears"])
+    }
+    @Test func rightMemoryWins() throws {
+        let m = try Memory(file: fresh())
+        try m.add(Note(kind: .heard, text: "I had coffee this morning"))
+        try m.add(Note(kind: .fact, text: "Sara likes her coffee black"))
+        try m.add(Note(kind: .heard, text: "Traffic was awful"))
+        #expect(m.search("how does Sara like her coffee").first?.text == "Sara likes her coffee black")
+        #expect(m.search("elephants").isEmpty)
+    }
+    @Test func forgetsForGood() throws {
+        let f = fresh(), m = try Memory(file: f)
+        try m.add(Note(kind: .fact, text: "secret plan")); try m.add(Note(kind: .fact, text: "keep this"))
+        try m.remove(ids: Set(m.search("secret").map(\.id)))
+        #expect(try Memory(file: f).notes.map(\.text) == ["keep this"])
+        #expect(try !String(contentsOf: f, encoding: .utf8).contains("secret"))
+    }
+    @Test func knowsPeople() throws {
+        let m = try Memory(file: fresh())
+        try m.add(Note(kind: .heard, text: "I had lunch with my sister Sara"))
+        try m.add(Note(kind: .heard, text: "Omar is my accountant"))
+        try m.add(Note(kind: .heard, text: "Sara's flight lands at nine"))
+        #expect(m.people().map(\.name) == ["Sara", "Omar"])
+        #expect(m.people().map(\.relation) == ["sister", "accountant"])
+        #expect(m.people().first?.mentions == 2)
+    }
+    @Test func fastWithYearsOfNotes() throws {
+        let f = fresh(), e = JSONEncoder()
+        var d = Data()
+        for i in 0..<50_000 { d.append(try e.encode(Note(kind: .heard, text: "note \(i) about project \(i % 97) and lunch"))); d.append(10) }
+        try d.write(to: f)
+        let m = try Memory(file: f), t = Date()
+        #expect(m.search("project 42").count == 6)
+        #expect(Date().timeIntervalSince(t) < 5)
+    }
+}
+
+@Suite struct RouterTests {
+    @Test(arguments: [
+        ("", Route.greet), ("Thank you.", .dismiss), ("never mind", .dismiss),
+        ("Remember that my locker code is 4417", .remember("my locker code is 4417")),
+        ("Forget about the locker", .forget("the locker")), ("Who do I know?", .people),
+        ("What's 10% of 50?", .answer("That's 5.")),
+        ("What's the weather in Paris?", .online("What's the weather in Paris?")),
+        ("Look up the tallest building", .online("the tallest building")),
+        ("What should I do this weekend?", .think("What should I do this weekend?")),
+        ("Remember when we went to Rome?", .think("Remember when we went to Rome?")),
+    ]) func routes(_ q: String, _ want: Route) { #expect(Router.route(q) == want) }
+
+    @Test(arguments: ["What's the latest on my divorce?", "Is my current salary enough?", "What news did my doctor give me?"])
+    func privateStaysOnPhone(_ q: String) { #expect(Router.route(q) == .think(q)) }
+
+    @Test func time() {
+        let d = Date(timeIntervalSince1970: 1_766_500_500)  // 14:35 UTC
+        #expect(Router.route("What time is it?", now: d, timeZone: .gmt) == .answer("It's 2:35 p.m."))
+    }
+    @Test func confirmations() {
+        #expect(yesOrNo("Yes, please.") == true); #expect(yesOrNo("No, don't") == false)
+        #expect(yesOrNo("What time is it?") == nil); #expect(yesOrNo("Yesterday was fine") == nil)
+        #expect(Character.wantsOnline("ONLINE.")); #expect(!Character.wantsOnline("You were online yesterday"))
+    }
+    @Test func promptIsBounded() {
+        let long = (0..<50).map { Note(kind: .heard, text: String(repeating: "word\($0) ", count: 100)) }
+        let p = Prompt.build(request: "hello", memories: long, recent: long)
+        #expect(p.count < 4_200); #expect(p.hasSuffix("REQUEST: hello"))
+    }
+}
+
+@Suite struct VoiceGateTests {
+    /// A fake speaker: a fixed direction plus wobble.
+    func voice(_ seed: Int, _ take: Int, wobble: Float) -> [Float] {
+        var a = SeededRandom(UInt64(seed)), b = SeededRandom(UInt64(seed * 1000 + take))
+        return (0..<256).map { _ in a.next() + wobble * b.next() }
+    }
+    @Test func acceptsOwnerRejectsOthers() throws {
+        let gate = try VoiceGate(samples: (0..<8).map { voice(1, $0, wobble: 0.5) })
+        #expect((100..<200).allSatisfy { gate.isOwner(voice(1, $0, wobble: 0.5)) })
+        #expect((2..<102).allSatisfy { !gate.isOwner(voice($0, 0, wobble: 0.5)) })
+    }
+    @Test func refusesBadEnrolment() {
+        #expect(throws: VoiceGate.EnrolError.needMoreSamples) { try VoiceGate(samples: [[1, 0], [1, 0]]) }
+        #expect(throws: VoiceGate.EnrolError.inconsistentSamples) { try VoiceGate(samples: (1...6).map { voice($0, 0, wobble: 0) }) }
+    }
+    @Test func rejectsRubbish() throws {
+        let gate = try VoiceGate(samples: (0..<5).map { voice(1, $0, wobble: 0.3) })
+        #expect(!gate.isOwner([])); #expect(!gate.isOwner([Float](repeating: 0, count: 256))); #expect(!gate.isOwner([Float](repeating: .nan, count: 256)))
+    }
+}
+struct SeededRandom {
+    var s: UInt64
+    init(_ seed: UInt64) { s = seed &* 0x9E37_79B9_7F4A_7C15 | 1 }
+    mutating func next() -> Float { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return Float(s % 20_001) / 10_000 - 1 }
+}
+
+@Suite struct ClaudeTests {
+    func json(_ s: String) -> Data { Data(s.utf8) }
+    @Test func sendsOnlyTheQuestion() throws {
+        let o = try JSONSerialization.jsonObject(with: Claude.body(question: "Tallest building?")) as! [String: Any]
+        let m = o["messages"] as! [[String: Any]]
+        #expect(m.count == 1); #expect(m[0]["content"] as? String == "Tallest building?")
+    }
+    @Test func readsAnswers() throws {
+        let ok = #"{"stop_reason":"end_turn","content":[{"type":"text","text":"Let me look."},{"type":"server_tool_use","id":"a"},{"type":"web_search_tool_result","content":[]},{"type":"text","text":"It is "},{"type":"text","text":"sunny."}]}"#
+        #expect(try Claude.read(json(ok), status: 200) == .text("It is sunny."))
+        #expect(try Claude.read(json(#"{"stop_reason":"refusal","content":[]}"#), status: 200) == .declined)
+        #expect(throws: Claude.Failure.badKey) { try Claude.read(Data(), status: 401) }
+        #expect(throws: Claude.Failure.busy) { try Claude.read(Data(), status: 529) }
+        #expect(throws: Claude.Failure.unreadable) { try Claude.read(json("nope"), status: 200) }
+    }
+    @Test func resumesAfterPause() throws {
+        guard case .paused(let d) = try Claude.read(json(#"{"stop_reason":"pause_turn","content":[{"type":"text","text":"x"}]}"#), status: 200) else { Issue.record("no pause"); return }
+        let o = try JSONSerialization.jsonObject(with: Claude.body(question: "q", pausedContent: [d])) as! [String: Any]
+        #expect((o["messages"] as! [[String: Any]]).map { $0["role"] as! String } == ["user", "assistant"])
+    }
+}
