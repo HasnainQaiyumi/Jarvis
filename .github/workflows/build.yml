@@ -27,7 +27,7 @@ jobs:
           xcodebuild -project App/Alden.xcodeproj -scheme Alden -configuration Release \
             -destination generic/platform=iOS -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build > build.log 2>&1 || {
-              grep -E '(error|warning: unre).*' build.log | sort -u | head -9 | while read -r l; do echo "::error::$l"; done
+              grep -E '^/.*\.swift:[0-9]+:[0-9]+: error: |^error: ' build.log | sed 's|.*/App/Sources/||' | sort -u | head -9 | while read -r l; do echo "::error::$l"; done
               tail -60 build.log; exit 1; }
       - name: Package for sideloading
         run: |

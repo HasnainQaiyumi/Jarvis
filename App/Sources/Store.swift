@@ -40,10 +40,12 @@ enum Store {
 }
 
 enum Keychain {
-    private static let base: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.personal.alden",
-        kSecAttrAccount as String: "claude",
-    ]
+    private static var base: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.personal.alden",
+            kSecAttrAccount as String: "claude",
+        ]
+    }
     static var claudeKey: String? {
         var query = base, out: CFTypeRef?
         query[kSecReturnData as String] = true
