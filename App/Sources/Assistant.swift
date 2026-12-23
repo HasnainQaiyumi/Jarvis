@@ -73,7 +73,7 @@ final class Assistant {
             loop?.cancel()
             loop = Task { [weak self] in
                 for await sentence in heard { await self?.handle(sentence) }
-                await self?.streamEnded()
+                self?.streamEnded()
             }
             startHeartbeat()
         } catch {
@@ -202,7 +202,9 @@ final class Assistant {
         try? await Task.sleep(for: .milliseconds(250))
         ears.tap?.setMuted(false)
         followUpUntil = .now + 12
-        if wanted { state = .listening }
+        guard wanted else { return }
+        state = .listening
+        if !ears.isRunning { restartSoon("microphone stopped while speaking") }
     }
 
     // MARK: Memory
@@ -236,7 +238,10 @@ final class Assistant {
         }
     }
 
-    private func streamEnded() async { if wanted, !Task.isCancelled { await restart("recogniser ended") } }
+    private func streamEnded() { if wanted, !Task.isCancelled { restartSoon("recogniser ended") } }
+
+    /// Restarts from a fresh task: a restart cancels the listening loop, so the loop must not run it itself.
+    private func restartSoon(_ why: String) { Task { await restart(why) } }
 
     private func restart(_ why: String) async {
         guard wanted, !starting else { return }
