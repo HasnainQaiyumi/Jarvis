@@ -1,5 +1,5 @@
 @preconcurrency import AVFoundation
-import FluidAudio
+import SherpaOnnx
 import Speech
 
 /// One finished sentence with the sound it came from, held in memory only.
@@ -74,11 +74,12 @@ final class MicTap: @unchecked Sendable {
 @MainActor
 final class Ears {
     enum Problem: LocalizedError {
-        case noMicrophone, noLanguage, audio
+        case noMicrophone, noLanguage, audio, noVoiceprint
         var errorDescription: String? {
             switch self {
             case .noMicrophone: "Alden needs the microphone. Turn it on in Settings, Apps, Alden."
             case .noLanguage: "English speech recognition isn't available on this iPhone."
+            case .noVoiceprint: "The voice check couldn't load. Reinstall Alden."
             case .audio: "The microphone couldn't start. Another app may be using it."
             }
         }
@@ -131,7 +132,7 @@ final class Ears {
                     let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { continue }
                     let range = result.range
-                    out.yield(Heard(text: text, samples: tap.samples(from: range.start.seconds, to: range.end.seconds)))
+                    out.yield(Heard(text: text, samples: tap.samples(from: range.start.seconds - 0.25, to: range.end.seconds + 0.25)))
                 }
             } catch { Store.log("recogniser stopped: \(error.localizedDescription)") }
             out.finish()
@@ -166,19 +167,28 @@ final class Ears {
     }
 }
 
-/// Turns a stretch of speech into a voiceprint, on the Neural Engine.
+/// Turns a stretch of speech into a voiceprint, on the phone.
 actor VoiceprintReader {
-    private var manager: DiarizerManager?
+    private var extractor: SherpaOnnxSpeakerEmbeddingExtractorWrapper?
 
-    func prepare() async throws {
-        guard manager == nil else { return }
-        let models = try await DiarizerModels.downloadIfNeeded()
-        let m = DiarizerManager()
-        m.initialize(models: models)
-        manager = m
+    func prepare() -> Bool {
+        if extractor == nil {
+            autoreleasepool {
+                var config = sherpaOnnxSpeakerEmbeddingExtractorConfig(model: Models.path("speaker.onnx"), numThreads: 2)
+                let made = SherpaOnnxSpeakerEmbeddingExtractorWrapper(config: &config)
+                if made.impl != nil { extractor = made }
+            }
+        }
+        return extractor != nil
     }
     func read(_ samples: [Float]) -> [Float]? {
-        guard samples.count >= 9_600 else { return nil }  // 0.6 s
-        return try? manager?.extractSpeakerEmbedding(from: samples)
+        guard samples.count >= 9_600, let extractor else { return nil }  // 0.6 s
+        return autoreleasepool {
+            let stream = extractor.createStream()
+            stream.acceptWaveform(samples: samples)
+            stream.inputFinished()
+            let print = extractor.compute(stream: stream)
+            return print.isEmpty ? nil : print
+        }
     }
 }

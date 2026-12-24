@@ -6,6 +6,9 @@ public enum Route: Equatable, Sendable {
     case dismiss
     case remember(String)
     case forget(String)
+    case startNote
+    case endNote
+    case readNote
     case people
     case answer(String)
     case online(String)
@@ -19,7 +22,11 @@ public enum Router {
         if t.isEmpty { return .greet }
         if match(t, #"^(stop|cancel|never ?mind|be quiet|quiet|that's all|that is all|that will be all|thank you|thanks)( that's all| for now)?$"#) != nil { return .dismiss }
 
-        if let m = match(text, #"^(?:please )?(?:remember|note|don't forget|make a note)(?: down)?(?: that)?[,:]? (.+)$"#, options: .caseInsensitive),
+        if match(t, #"^(please )?(can you )?((take|start|make|begin|open|record|new)( down)?( a| some| my)?( new| quick| long)? (note|notes|voice note|dictation)|note mode|listen to this|take this down)( for me|,? please| now)?$"#) != nil { return .startNote }
+        if isEndOfNote(t) { return .endNote }
+        if match(t, #"^(please )?(read|play|repeat|tell me|give me|what was|what's|what is)( me)?( back)? (my |the |that )?(last |latest |previous )?(note|dictation)( back)?( to me)?$"#) != nil || match(t, #"^read (that|it|this) back( to me)?$"#) != nil { return .readNote }
+
+        if let m = match(text, #"^(?:please )?(?:remember|note|don't forget|make a note|take a note)(?: down)?(?: that)?[,:]? (.+)$"#, options: .caseInsensitive),
             match(t, #"^remember (when|what|who|where|how)\b"#) == nil
         { return .remember(m[1]) }
         if let m = match(text, #"^(?:please )?forget (?:about |that |what i said about )?(.+)$"#, options: .caseInsensitive) { return .forget(m[1]) }
@@ -39,10 +46,16 @@ public enum Router {
         return .think(text)
     }
 
+    /// Only a whole sentence ends a note, so "I need to end my notes with a joke" stays in the note.
+    public static func isEndOfNote(_ s: String) -> Bool {
+        let t = s.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        return match(t, #"^((ok|okay|right|and|alright),? )?(end|stop|finish|close|save|end of|that's the end of)( the| my| this| that)? (note|notes|dictation|note taking)( now| please)?$"#) != nil
+    }
+
     /// Things a phone cannot know by itself. Questions about the owner's own life always stay on the phone.
     static func needsInternet(_ t: String) -> Bool {
         if match(t, #"\b(i|me|my|mine|we|our|us)\b"#) != nil { return false }
-        return match(t, #"\b(weather|forecast|temperature|news|headlines|latest|right now|today's|current(ly)?|live|score|stock|share price|price of|exchange rate|bitcoin|gold price|traffic|flight|opening hours|who won|release date)\b"#) != nil
+        return match(t, #"\b(weather|forecast|temperature|news|headlines|latest|right now|today's|current(ly)?|live score|the score|stock|share price|price of|exchange rate|bitcoin|gold price|traffic|flight status|opening hours|who won|release date)\b"#) != nil
     }
 
     private static func format(_ d: Date, _ pattern: String, _ zone: TimeZone) -> String {
@@ -63,7 +76,7 @@ public func yesOrNo(_ s: String) -> Bool? {
 
 /// The text handed to the on-phone model: relevant memories, recent talk, then the request.
 public enum Prompt {
-    public static func build(request: String, memories: [Note], recent: [Note], now: Date = .now, limit: Int = 4_000) -> String {
+    public static func build(request: String, memories: [Recollection], recent: [Note], now: Date = .now, limit: Int = 7_000) -> String {
         let day = DateFormatter()
         day.locale = Locale(identifier: "en_GB_POSIX"); day.dateFormat = "EEE d MMM yyyy"
         var lines = ["TODAY: \(day.string(from: now))"], used = request.count + 60
@@ -72,8 +85,9 @@ public enum Prompt {
             used += line.count + 1; lines.append(line); return true
         }
         if !memories.isEmpty {
-            lines.append("MEMORY:")
-            for n in memories where !take("- (\(day.string(from: n.date))) \(clip(n.text))") { break }
+            lines.append("MEMORY (the owner's exact words):")
+            // One that is too long is skipped whole: half a detail is worse than none.
+            for m in memories { _ = take("- (\(day.string(from: m.date))) \(m.text)") }
         }
         let talk = recent.suffix(4)
         if !talk.isEmpty {

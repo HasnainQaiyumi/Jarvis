@@ -18,13 +18,17 @@ public struct VoiceGate: Codable, Sendable, Equatable {
         }
         guard let worst = scores.min(), worst > 0.3 else { throw EnrolError.inconsistentSamples }
         print = Self.unit(Self.mean(units)) ?? []
-        threshold = min(0.65, max(0.4, worst - 0.1))
+        threshold = min(0.65, max(0.5, worst - 0.1))
     }
 
     public func score(_ embedding: [Float]) -> Float {
         guard embedding.count == print.count, let u = Self.unit(embedding) else { return -1 }
         return Self.cosine(u, print)
     }
+
+    /// Looser check for note mode, which the owner has started: only drops voices that are clearly not theirs,
+    /// so a mumbled detail is not lost.
+    public func mayBeOwner(_ embedding: [Float]) -> Bool { score(embedding) >= threshold - 0.1 }
 
     public func isOwner(_ embedding: [Float]) -> Bool { score(embedding) >= threshold }
 

@@ -1,6 +1,7 @@
 import Core
 import Foundation
 import FoundationModels
+import NaturalLanguage
 
 struct LoanTool: Tool {
     let name = "loan"
@@ -46,6 +47,18 @@ struct SumTool: Tool {
     }
 }
 
+/// Words close in meaning, from the dictionary built into iOS, so "vehicle" finds "car".
+enum Thesaurus {
+    static func related(to text: String) -> Set<String> {
+        guard let words = NLEmbedding.wordEmbedding(for: .english) else { return [] }
+        var out = Set<String>()
+        for w in text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init) where w.count > 3 {
+            for (near, distance) in words.neighbors(for: w, maximumCount: 6) where distance < 0.95 { out.insert(near) }
+        }
+        return out
+    }
+}
+
 /// Thinks on the phone, with no internet.
 struct Brain {
     static var problem: String? {
@@ -57,9 +70,12 @@ struct Brain {
         }
     }
 
-    func think(_ request: String, memories: [Note], recent: [Note]) async -> String {
-        if let problem = Self.problem { return problem }
-        for size in [6_000, 2_000] {
+    func think(_ request: String, memories: [Recollection], recent: [Note]) async -> String {
+        if let problem = Self.problem {
+            // Without the thinking model it can still find and read out what was said.
+            return memories.first.map { "You said: \($0.text)" } ?? problem
+        }
+        for size in [7_000, 2_500] {
             let session = LanguageModelSession(tools: [LoanTool(), SavingsTool(), SumTool()], instructions: Character.instructions)
             do {
                 let prompt = Prompt.build(request: request, memories: memories, recent: recent, limit: size)

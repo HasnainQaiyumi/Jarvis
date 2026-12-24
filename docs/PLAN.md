@@ -2,6 +2,12 @@
 
 Status: approved. Version 0.1 is being built.
 
+Decisions made while building:
+- Voice and voice check run on sherpa-onnx 1.13.8, not FluidAudio. FluidAudio's Kokoro is documented to crash on iOS 26.4+ and 27, and uses American pronunciation.
+- sherpa-onnx 2.x is not used: it silently skips numbers and unknown names. Check this before upgrading.
+- sherpa-onnx 1.x includes eSpeak NG (GPL-3.0). Fine for private use; replace it before ever distributing the app.
+- Note mode saves the owner's sentences word for word. Answers show the original words.
+
 **Goal:** a private, voice-first assistant on one iPhone 17 Pro Max that knows its owner, remembers
 conversations and people, works offline, does money maths, and ignores other people's voices.
 
@@ -13,7 +19,7 @@ character, the actor's voice or the film's interface.
 
 | # | Feature | How | Offline? |
 |---|---|---|---|
-| 1 | Talk and listen | Apple `SpeechAnalyzer` for hearing; original blended British voices on Kokoro (Apache 2.0) via FluidAudio for speaking | Yes |
+| 1 | Talk and listen | Apple `SpeechAnalyzer` for hearing; original blended British voices on Kokoro, run by sherpa-onnx, for speaking | Yes |
 | 2 | Only obeys the owner | Voiceprint from about 1 minute of enrolment, checked on every command | Yes |
 | 3 | Memory | Encrypted on-phone database: facts, people, past conversations; view, edit, delete | Yes |
 | 4 | Thinking | Apple's on-phone model offline; Claude online for harder questions (switchable) | Partly |

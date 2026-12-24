@@ -38,6 +38,17 @@ struct HomeView: View {
             VStack(spacing: 12) {
                 if !assistant.lastHeard.isEmpty { Text(assistant.lastHeard).font(.body).foregroundStyle(.white.opacity(0.6)) }
                 if !assistant.lastReply.isEmpty { Text(assistant.lastReply).font(.system(.title3, design: .serif)).foregroundStyle(.white) }
+                if let source = assistant.lastSource {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Your words, \(source.date.formatted(.dateTime.weekday().day().month().hour().minute()))")
+                                .font(.caption).foregroundStyle(Color.amber)
+                            Text(source.text).font(.callout).foregroundStyle(.white.opacity(0.85)).textSelection(.enabled)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading).multilineTextAlignment(.leading).padding(14)
+                    }
+                    .frame(maxHeight: 170).background(Color.panel, in: .rect(cornerRadius: 14))
+                }
             }
             .multilineTextAlignment(.center).frame(maxWidth: .infinity)
             Spacer()
@@ -68,6 +79,12 @@ struct HomeView: View {
         return assistant.isOn ? "Stop listening" : "Start listening"
     }
     private var status: String {
+        if let n = assistant.noteLength, assistant.state == .listening {
+            return "Taking a note: \(n) \(n == 1 ? "sentence" : "sentences") saved. Say “end note” to finish."
+        }
+        return general
+    }
+    private var general: String {
         switch assistant.state {
         case .off: "Not listening"
         case .preparing(let what): what + "…"
@@ -127,7 +144,7 @@ struct EnrolView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             Text("Teach \(Core.Character.name) your voice").font(.system(.largeTitle, design: .serif))
-            Text("Read each sentence aloud in your normal voice, somewhere quiet. The first time also downloads the voice files, so use Wi-Fi.")
+            Text("Read each sentence aloud in your normal voice, somewhere quiet. The first time may fetch Apple's speech files, so use Wi-Fi.")
                 .foregroundStyle(.white.opacity(0.7))
             Spacer()
             if assistant.isEnrolling {
@@ -158,8 +175,21 @@ struct MemoryView: View {
     @State private var confirming = false
 
     var body: some View {
-        let notes = assistant.notes(matching: search), people = assistant.people()
+        let notes = assistant.notes(matching: search), people = assistant.people(), dictated = assistant.dictated()
         List {
+            if search.isEmpty, !dictated.isEmpty {
+                Section("Notes") {
+                    ForEach(dictated) { n in
+                        NavigationLink { NoteView(note: n) } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(n.text).lineLimit(2)
+                                Text(n.date, format: .dateTime.weekday().day().month().hour().minute()).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .onDelete { rows in assistant.forget(Set(rows.flatMap { dictated[$0].ids })) }
+                }
+            }
             if search.isEmpty, !people.isEmpty {
                 Section("People") {
                     ForEach(people) { p in LabeledContent(p.name, value: p.relation ?? "") }
@@ -187,6 +217,18 @@ struct MemoryView: View {
             Button("Erase everything", role: .destructive) { assistant.forgetEverything() }
         }
         .onAppear { assistant.openMemory() }
+    }
+}
+
+struct NoteView: View {
+    let note: Recollection
+    var body: some View {
+        ScrollView {
+            Text(note.text).font(.system(.body, design: .serif)).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(20)
+        }
+        .navigationTitle(note.date.formatted(.dateTime.day().month().hour().minute()))
+        .toolbar { ShareLink(item: note.text) }
     }
 }
 

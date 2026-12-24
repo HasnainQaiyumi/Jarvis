@@ -16,22 +16,36 @@ jobs:
   iphone:
     needs: core
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: { path: App/Models, key: "models-${{ hashFiles('App/fetch-models.sh', 'App/Voices/*') }}" }
+      - run: "[ -f App/Models/voices.bin ] || App/fetch-models.sh"
       - run: brew install xcodegen
       - run: xcodegen generate --spec App/project.yml
-      - name: Build
+      - name: Build for iPhone
         run: |
           set -o pipefail
           xcodebuild -project App/Alden.xcodeproj -scheme Alden -configuration Release \
             -destination generic/platform=iOS -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build > build.log 2>&1 || {
-              grep -E '^/.*\.swift:[0-9]+:[0-9]+: error: |^error: ' build.log | sed 's|.*/App/Sources/||' | sort -u | head -9 | while read -r l; do echo "::error::$l"; done
+              grep -E '^/.*\.swift:[0-9]+:[0-9]+: error: |error: |Undefined symbol|ld: ' build.log | sed 's|.*/App/Sources/||' | cut -c1-600 | sort -u | head -9 | while read -r l; do echo "::error::$l"; done
               tail -60 build.log; exit 1; }
+      - name: Test in the iPhone simulator
+        run: |
+          set -o pipefail
+          id=$(xcrun simctl list devices available -j | jq -r '[.devices[][]|select(.name|startswith("iPhone"))][-1].udid')
+          xcodebuild -project App/Alden.xcodeproj -scheme Alden -destination "id=$id" -derivedDataPath build-sim test > test.log 2>&1 || {
+              grep -E 'error: |Undefined symbol|failed|crashed' test.log | sed 's|.*/App/||' | cut -c1-600 | sort -u | head -9 | while read -r l; do echo "::error::$l"; done
+              tail -80 test.log; exit 1; }
+          echo "::notice::$(grep -E "Test Case.*(passed|skipped)|Executed" test.log | sed -E "s/.*(AppTests )//" | sort -u | tr '\n' ' ' | cut -c1-900)"
       - name: Package for sideloading
         run: |
-          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/Alden.app Payload/
-          zip -qry Alden.ipa Payload && ls -la Alden.ipa
+          app=build/Build/Products/Release-iphoneos/Alden.app
+          for f in voice.onnx voices.bin tokens.txt speaker.onnx espeak-ng-data/en_dict; do test -s "$app/Models/$f"; done
+          mkdir Payload && cp -R "$app" Payload/ && zip -qry Alden.ipa Payload
+          p() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Info.plist" | tr '\n' ' '; }
+          echo "::notice::IPA $(du -h Alden.ipa | cut -f1); id $(p CFBundleIdentifier); iOS $(p MinimumOSVersion); background $(p UIBackgroundModes); mic: $(p NSMicrophoneUsageDescription); arch $(lipo -archs "$app/Alden"); sha256 $(shasum -a 256 Alden.ipa | cut -c1-64)"
       - uses: actions/upload-artifact@v4
-        with: { name: Alden-ipa, path: Alden.ipa, retention-days: 30 }
+        with: { name: Alden-ipa, path: Alden.ipa, retention-days: 30, compression-level: 0 }

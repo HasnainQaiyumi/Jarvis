@@ -12,8 +12,13 @@ final class Assistant {
     private enum Question { case forget(Set<UUID>), goOnline(String) }
 
     private(set) var state = State.off
+    private var wanted = false
     private(set) var lastHeard = ""
     private(set) var lastReply = ""
+    /// The owner's own words behind the last answer, so details can be checked.
+    private(set) var lastSource: Recollection?
+    /// Sentences saved so far in the note being dictated, or nil when not taking one.
+    private(set) var noteLength: Int?
     private(set) var ignoredVoices = 0
     private(set) var gate = Store.loadGate()
     private(set) var memoryVersion = 0
@@ -37,7 +42,7 @@ final class Assistant {
     @ObservationIgnored private var followUpUntil = Date.distantPast
     @ObservationIgnored private var question: Question?
     @ObservationIgnored private var enrolSamples: [[Float]]?
-    @ObservationIgnored private var wanted = false
+    @ObservationIgnored private var noteSession: UUID?
     @ObservationIgnored private var starting = false
 
     private init() {
@@ -54,20 +59,21 @@ final class Assistant {
     // MARK: On and off
 
     func start() async {
-        guard gate != nil || isEnrolling, !starting else { return }
-        guard state == .off || !ears.isRunning else { return }
-        starting = true; defer { starting = false }
+        guard gate != nil || isEnrolling else { return }
         wanted = true
+        guard !starting, state == .off || !ears.isRunning else { return }
+        starting = true; defer { starting = false }
         do {
             if memory == nil { memory = try Memory(file: Store.memoryFile) }
-            state = .preparing("Getting my hearing ready")
-            try await prints.prepare()
-            state = .preparing("Finding my voice")
+            state = .preparing("Waking up")
+            guard await prints.prepare() else { throw Ears.Problem.noVoiceprint }
             // Without the voice model it can still talk, using an iOS voice.
-            do { try await voice.prepare() } catch { Store.log("voice model: \(error.localizedDescription)") }
+            if await !voice.prepare() { Store.log("voice model did not load") }
             guard wanted else { state = .off; return }
             let names = [Core.Character.name] + (memory?.people().map(\.name) ?? [])
             let heard = try await ears.start(names: names)
+            // Stopped while starting: the microphone must not stay on.
+            guard wanted else { await ears.stop(); state = .off; return }
             state = .listening
             Store.log("listening")
             loop?.cancel()
@@ -85,6 +91,7 @@ final class Assistant {
     func stop() async {
         wanted = false
         enrolSamples = nil
+        endNote()
         loop?.cancel(); heartbeat?.cancel()
         voice.stop()
         await ears.stop()
@@ -128,7 +135,26 @@ final class Assistant {
 
     private func handle(_ heard: Heard) async {
         if isEnrolling { return await enrol(heard) }
-        guard let gate, let print = await prints.read(heard.samples), gate.isOwner(print) else {
+        guard let gate else { return }
+        let print = await prints.read(heard.samples)
+        if let noteSession {
+            // Whoever is clearly someone else is dropped; a mumbled or very short sentence is kept.
+            if let print, !gate.mayBeOwner(print) { ignoredVoices += 1; return }
+            let command = WakePhrase.command(in: heard.text)
+            if Router.isEndOfNote(heard.text) || command.map({ ["", "stop", "done", "that's it", "that's all", "finish", "end", "save it"].contains($0.lowercased()) || Router.isEndOfNote($0) }) == true {
+                let count = noteLength ?? 0
+                endNote()
+                return await speak(count == 0 ? "Nothing to save, so I've left it." : "Saved, word for word.")
+            }
+            if command == nil {
+                if remember(.init(kind: .note, text: heard.text, session: noteSession)) { noteLength = (noteLength ?? 0) + 1 } else {
+                    endNote()
+                    await speak("I've had to stop. I couldn't save that last part; the phone may be out of space.")
+                }
+                return
+            }
+        }
+        guard let print, gate.isOwner(print) else {
             // Someone else, or too short to tell. The words and the sound are dropped here.
             ignoredVoices += 1
             return
@@ -139,10 +165,14 @@ final class Assistant {
             return
         }
         lastHeard = request
+        lastSource = nil
         state = .thinking
         let reply = await answer(request)
+        guard wanted else { return }
         if let reply { await speak(reply) } else { state = .listening }
     }
+
+    private func endNote() { noteSession = nil; noteLength = nil }
 
     private func answer(_ request: String) async -> String? {
         if let question {
@@ -166,19 +196,29 @@ final class Assistant {
             let found = memory?.search(text, limit: 5) ?? []
             guard let first = found.first else { return "I have nothing about that." }
             question = .forget(Set(found.map(\.id)))
-            return found.count == 1 ? "You told me: \(first.text). Shall I forget it?" : "I have \(found.count) memories about that, including: \(first.text). Shall I forget them all?"
+            return found.count == 1 ? "You told me: \(first.text). To forget it, say: yes, go ahead." : "I have \(found.count) memories about that, including: \(first.text). To forget them all, say: yes, go ahead."
+        case .startNote:
+            noteSession = UUID(); noteLength = 0
+            return "Go ahead. I'll keep quiet until you say, end note."
+        case .endNote: return "I'm not taking a note at the moment."
+        case .readNote:
+            guard let last = memory?.dictated().first else { return "You haven't dictated a note yet." }
+            lastSource = last
+            return last.text
         case .people:
             let people = memory?.people().prefix(5) ?? []
             guard !people.isEmpty else { return "You haven't introduced me to anyone yet." }
             return "I know of " + people.map { p in p.relation.map { "\(p.name), your \($0)" } ?? p.name }.formatted(.list(type: .and)) + "."
         case .online(let q): return await online(q)
         case .think(let q):
-            let reply = await Brain().think(q, memories: memory?.search(q) ?? [], recent: memory?.notes.filter { $0.kind == .talk }.suffix(4) ?? [])
+            let found = memory?.recall(q, related: Thesaurus.related(to: q)) ?? []
+            let reply = await Brain().think(q, memories: found, recent: memory?.notes.filter { $0.kind == .talk }.suffix(4) ?? [])
             guard !Core.Character.wantsOnline(reply) else {
                 guard allowOnline, Keychain.claudeKey != nil else { return "That's beyond what I can work out offline." }
                 question = .goOnline(q)
-                return "I'd need to go online for that. Only your question would be sent. Shall I?"
+                return "I'd need to go online for that. Only your question would be sent. If that's all right, say: yes, go ahead."
             }
+            lastSource = found.first
             remember(.init(kind: .talk, text: q, reply: reply))
             return reply
         }
@@ -218,6 +258,7 @@ final class Assistant {
         guard let memory else { return [] }
         return text.isEmpty ? Array(memory.notes.suffix(300).reversed()) : memory.search(text, limit: 100)
     }
+    func dictated() -> [Recollection] { _ = memoryVersion; return memory?.dictated() ?? [] }
     func people() -> [Person] { _ = memoryVersion; return memory?.people() ?? [] }
     func forget(_ ids: Set<UUID>) { try? memory?.remove(ids: ids); memoryVersion += 1 }
     func forgetEverything() { try? memory?.removeAll(); memoryVersion += 1 }

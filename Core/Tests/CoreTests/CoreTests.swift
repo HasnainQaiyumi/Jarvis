@@ -120,8 +120,8 @@ import Testing
     }
     @Test func promptIsBounded() {
         let long = (0..<50).map { Note(kind: .heard, text: String(repeating: "word\($0) ", count: 100)) }
-        let p = Prompt.build(request: "hello", memories: long, recent: long)
-        #expect(p.count < 4_200); #expect(p.hasSuffix("REQUEST: hello"))
+        let p = Prompt.build(request: "hello", memories: long.map { Recollection([$0]) }, recent: long)
+        #expect(p.count < 7_200); #expect(p.hasSuffix("REQUEST: hello"))
     }
 }
 
@@ -170,5 +170,77 @@ struct SeededRandom {
         guard case .paused(let d) = try Claude.read(json(#"{"stop_reason":"pause_turn","content":[{"type":"text","text":"x"}]}"#), status: 200) else { Issue.record("no pause"); return }
         let o = try JSONSerialization.jsonObject(with: Claude.body(question: "q", pausedContent: [d])) as! [String: Any]
         #expect((o["messages"] as! [[String: Any]]).map { $0["role"] as! String } == ["user", "assistant"])
+    }
+}
+
+@Suite struct NoteTests {
+    let file = FileManager.default.temporaryDirectory.appending(path: "\(UUID()).jsonl")
+    var london: Calendar { var c = Calendar(identifier: .gregorian); c.timeZone = TimeZone(identifier: "Europe/London")!; return c }
+    /// Wednesday 23 December 2026, 3 p.m.
+    let now = ISO8601DateFormatter().date(from: "2026-12-23T15:00:00Z")!
+
+    func ramble(_ m: Memory, _ lines: [String], hoursAgo: Double, session: UUID? = UUID()) throws {
+        for (i, l) in lines.enumerated() {
+            try m.add(Note(kind: session == nil ? .heard : .note, text: l, session: session, date: now.addingTimeInterval(-hoursAgo * 3600 + Double(i) * 6)))
+        }
+    }
+    let kitchen = ["Right so I finally got hold of the plumber.", "His name is Tariq I think.", "He said it'll be four hundred and eighty five pounds.",
+        "And he can come on the ninth of January but only before eleven.", "Anyway the tiles are a separate thing.", "The tile shop wants a deposit of two hundred."]
+
+    @Test func findsDetailInTheNextSentence() throws {
+        let m = try Memory(file: file)
+        try ramble(m, kitchen, hoursAgo: 30)
+        for i in 0..<200 { try m.add(Note(kind: .heard, text: "Chatter number \(i) about lunch and the office", date: now.addingTimeInterval(-Double(i) * 900))) }
+        try m.add(Note(kind: .talk, text: "What did the plumber quote me?", reply: "I don't know.", date: now.addingTimeInterval(-60)))
+        let r = try #require(m.recall("What did the plumber quote me?", now: now, calendar: london).first)
+        #expect(r.text.contains("four hundred and eighty five pounds")); #expect(r.text.contains("ninth of January"))
+        #expect(r.kind == .note)
+    }
+    @Test func readsBackWordForWord() throws {
+        let m = try Memory(file: file)
+        try ramble(m, kitchen, hoursAgo: 30); try ramble(m, ["Second note.", "Just this."], hoursAgo: 1)
+        let again = try Memory(file: file).dictated()
+        #expect(again.map(\.text) == ["Second note. Just this.", kitchen.joined(separator: " ")])
+        #expect(Set(again[1].ids).count == 6)
+    }
+    @Test func aQuestionMidNoteDoesNotSplitIt() throws {
+        let m = try Memory(file: file), s = UUID()
+        try m.add(Note(kind: .note, text: "One.", session: s)); try m.add(Note(kind: .talk, text: "Time?", reply: "Three."))
+        try m.add(Note(kind: .note, text: "Two.", session: s))
+        #expect(m.dictated().map(\.text) == ["One. Two."])
+    }
+    @Test func understandsDays() throws {
+        let m = try Memory(file: file)
+        try ramble(m, ["The dentist moved me to Friday."], hoursAgo: 28, session: nil)
+        try ramble(m, ["The dentist rang again and it is Thursday now."], hoursAgo: 5, session: nil)
+        #expect(m.recall("what did I say yesterday?", now: now, calendar: london).map(\.text) == ["The dentist moved me to Friday."])
+        #expect(m.recall("what did I say about the dentist this morning", now: now, calendar: london).first?.text.contains("Thursday") == true)
+        #expect(m.recall("what did I say on Tuesday", now: now, calendar: london).count == 1)
+        #expect(m.recall("what did I say about elephants yesterday", now: now, calendar: london).isEmpty)
+    }
+    @Test func findsWordsCloseInMeaning() throws {
+        let m = try Memory(file: file)
+        try m.add(Note(kind: .fact, text: "The car is on level three"))
+        #expect(m.recall("where is my vehicle").isEmpty)
+        #expect(m.recall("where is my vehicle", related: ["car", "truck"]).count == 1)
+    }
+    @Test(arguments: ["take a note", "Take some notes, please.", "start a new note", "Listen to this", "Make a note.", "note mode"])
+    func starts(_ s: String) { #expect(Router.route(s) == .startNote) }
+    @Test(arguments: ["End note.", "Okay, end the note", "stop dictation", "Save the note please"])
+    func ends(_ s: String) { #expect(Router.isEndOfNote(s)); #expect(Router.route(s) == .endNote) }
+    @Test(arguments: ["I must end my notes with a joke", "Then he handed me the end note from the file", "Stop"])
+    func staysInNote(_ s: String) { #expect(!Router.isEndOfNote(s)) }
+    @Test(arguments: ["Read my last note", "read that back", "read me back the note", "What was my last note?"])
+    func reads(_ s: String) { #expect(Router.route(s) == .readNote) }
+    @Test func shortNotesStillWork() {
+        #expect(Router.route("Make a note that the boiler code is 4471") == .remember("the boiler code is 4471"))
+        #expect(Router.route("take a note: call Mum") == .remember("call Mum"))
+        #expect(Router.route("How long do octopuses live?") == .think("How long do octopuses live?"))
+    }
+    @Test func soundsRightAloud() {
+        #expect(Spoken.text("That's £81,939.67 a year, not $5.00.") == "That's 81,939 pounds and 67 pence a year, not 5 dollars.")
+        #expect(Spoken.text("£3.05, €2 million, 2:35 p.m., 9:05") == "3 pounds and 5 pence, 2 million euros, 2 35 p.m., 9 oh 5")
+        #expect(Spoken.sentences("Yes. It is 2 35 p.m. and all is well. Shall I go on? No.") == ["Yes. It is 2 35 p.m. and all is well.", "Shall I go on? No."])
+        #expect(Spoken.sentences("One thing").count == 1); #expect(Spoken.sentences("").isEmpty)
     }
 }

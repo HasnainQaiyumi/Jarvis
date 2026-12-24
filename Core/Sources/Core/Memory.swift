@@ -5,15 +5,32 @@ public struct Note: Codable, Sendable, Identifiable, Equatable {
         case fact        // told to remember
         case heard       // the owner speaking near the phone
         case talk        // a conversation with the assistant
+        case note        // dictated in note mode, word for word
     }
     public let id: UUID
     public let date: Date
     public let kind: Kind
     public let text: String
     public let reply: String?
+    /// Sentences dictated in one go share a session.
+    public let session: UUID?
 
-    public init(kind: Kind, text: String, reply: String? = nil, date: Date = .now, id: UUID = UUID()) {
-        self.id = id; self.date = date; self.kind = kind; self.text = text; self.reply = reply
+    public init(kind: Kind, text: String, reply: String? = nil, session: UUID? = nil, date: Date = .now, id: UUID = UUID()) {
+        self.id = id; self.date = date; self.kind = kind; self.text = text; self.reply = reply; self.session = session
+    }
+}
+
+/// Something remembered, in the owner's exact words, with the sentences around it for context.
+public struct Recollection: Sendable, Equatable, Identifiable {
+    public var id: UUID { ids[0] }
+    public let ids: [UUID]
+    public let date: Date
+    public let kind: Note.Kind
+    public let text: String
+
+    init(_ notes: ArraySlice<Note>) {
+        ids = notes.map(\.id); date = notes.first!.date; kind = notes.first!.kind
+        text = notes.map(\.text).joined(separator: " ")
     }
 }
 
@@ -71,24 +88,77 @@ public final class Memory {
 
     public func removeAll() throws { try remove(ids: Set(notes.map(\.id))) }
 
-    /// Best matches first. Rare words count more, facts beat chatter, recent beats old.
-    public func search(_ query: String, limit: Int = 6, now: Date = .now) -> [Note] {
-        let wanted = Set(Self.words(query))
+    /// Best matches first. Rare words count more, facts and notes beat chatter, recent beats old.
+    /// `related` holds words close in meaning ("car" for "vehicle"), which count for less.
+    public func search(_ query: String, related: Set<String> = [], limit: Int = 6, now: Date = .now) -> [Note] {
+        ranked(query, related: related, within: nil, now: now).prefix(limit).map { notes[$0] }
+    }
+
+    /// What the owner said about something, with the sentences either side, because the detail asked
+    /// for is often in the sentence after the one that matches. Understands "yesterday" and the like.
+    public func recall(_ query: String, related: Set<String> = [], limit: Int = 5, now: Date = .now, calendar: Calendar = .current) -> [Recollection] {
+        let when = When.find(in: query, now: now, calendar: calendar)
+        var hits = ranked(when?.rest ?? query, related: related, within: when?.range, now: now)
+        // "What did I say yesterday?" has no topic, so everything from then counts, in order.
+        if hits.isEmpty, let when, Self.words(when.rest).allSatisfy(Self.asking.contains) {
+            hits = notes.indices.filter { when.range.contains(notes[$0].date) && notes[$0].kind != .talk }
+        }
+        var taken = Set<Int>(), found: [Recollection] = []
+        for i in hits where !taken.contains(i) && found.count < limit {
+            var low = i, high = i
+            while low > 0, i - low < 2, !taken.contains(low - 1), joined(low - 1, low) { low -= 1 }
+            while high + 1 < notes.count, high - i < 4, !taken.contains(high + 1), joined(high, high + 1) { high += 1 }
+            taken.formUnion(low...high)
+            found.append(Recollection(notes[low...high]))
+        }
+        return found
+    }
+
+    /// Dictated notes, newest first, each whole.
+    public func dictated() -> [Recollection] {
+        var out: [Recollection] = [], i = 0
+        while i < notes.count {
+            guard notes[i].kind == .note else { i += 1; continue }
+            // Something else said mid-note is stored in between, so gather by session, not position.
+            let session = notes[i].session
+            if session == nil || !notes[..<i].contains(where: { $0.session == session }) {
+                out.append(Recollection(session == nil ? notes[i...i] : notes[i...].filter { $0.session == session }[...]))
+            }
+            i += 1
+        }
+        return out.reversed()
+    }
+
+    private func joined(_ a: Int, _ b: Int) -> Bool {
+        let (x, y) = (notes[a], notes[b])
+        return x.kind == y.kind && x.session == y.session && (x.kind == .note || x.kind == .heard)
+            && y.date.timeIntervalSince(x.date) < 180
+    }
+
+    private func ranked(_ query: String, related: Set<String>, within range: Range<Date>?, now: Date) -> [Int] {
+        let wanted = Set(Self.words(query)).subtracting(Self.asking)
+        let near = Set(related.flatMap(Self.words)).subtracting(wanted)
         guard !wanted.isEmpty else { return [] }
         var seenIn: [String: Int] = [:]
-        for words in index { for w in Set(words) where wanted.contains(w) { seenIn[w, default: 0] += 1 } }
+        for words in index { for w in Set(words) where wanted.contains(w) || near.contains(w) { seenIn[w, default: 0] += 1 } }
         let total = Double(notes.count)
-        return notes.indices.compactMap { i -> (Note, Double)? in
-            let hits = wanted.intersection(index[i])
-            guard !hits.isEmpty else { return nil }
-            var score = hits.reduce(0) { $0 + log(1 + total / Double(seenIn[$1] ?? 1)) }
-            score *= notes[i].kind == .fact ? 1.6 : 1
+        func weight(_ w: String) -> Double { log(1 + total / Double(seenIn[w] ?? 1)) }
+        return notes.indices.compactMap { i -> (Int, Double)? in
+            if let range, !range.contains(notes[i].date) { return nil }
+            let words = Set(index[i])
+            var score = wanted.intersection(words).reduce(0) { $0 + weight($1) }
+            score += near.intersection(words).reduce(0) { $0 + 0.4 * weight($1) }
+            guard score > 0 else { return nil }
+            // Old questions to the assistant look just like the new one, so they must not win.
+            let trust: Double = switch notes[i].kind { case .fact: 1.6; case .note: 1.4; case .heard: 1; case .talk: 0.3 }
             let days = max(0, now.timeIntervalSince(notes[i].date) / 86_400)
-            return (notes[i], score * (1 + 0.3 / (1 + days / 30)))
+            return (i, score * trust * (1 + 0.3 / (1 + days / 30)))
         }
-        .sorted { $0.1 == $1.1 ? $0.0.date > $1.0.date : $0.1 > $1.1 }
-        .prefix(limit).map(\.0)
+        .sorted { $0.1 == $1.1 ? notes[$0.0].date > notes[$1.0].date : $0.1 > $1.1 }.map(\.0)
     }
+
+    /// Words that ask rather than describe: "what did I say about the plumber" is about the plumber.
+    static let asking: Set<String> = Set("talk mention note told tell said spoke happen anything something everything exact exactly detail thing".split(separator: " ").map { stem(String($0)) })
 
     public func people() -> [Person] {
         var found: [String: Person] = [:]

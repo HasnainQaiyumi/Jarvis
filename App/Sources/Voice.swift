@@ -1,15 +1,50 @@
 @preconcurrency import AVFoundation
-import FluidAudio
+import Core
+import SherpaOnnx
 
 /// The assistant's own voices, blended for this app and shipped with it.
 enum VoiceChoice: String, CaseIterable, Identifiable {
     case warm, velvet, crisp
     var id: String { rawValue }
-    var file: String { "alden_\(rawValue)" }
+    /// Position in Models/voices.bin.
+    var number: Int { switch self { case .warm: 0; case .velvet: 1; case .crisp: 2 } }
     var pace: Float { switch self { case .warm: 0.93; case .velvet: 0.92; case .crisp: 0.97 } }
 }
 
-/// Speaks on the phone. Until the voice model has downloaded once, falls back to an iOS British voice.
+/// The bundled speech models. Everything is inside the app, so nothing is downloaded.
+enum Models {
+    static func path(_ name: String) -> String { Bundle.main.bundleURL.appending(path: "Models/\(name)").path }
+}
+
+/// Turns text into sound with the bundled voice model. Runs on the processor only, because iOS
+/// doesn't let apps use the graphics chip in the background.
+actor Synth {
+    private var tts: SherpaOnnxOfflineTtsWrapper?
+
+    func prepare() -> Bool {
+        if tts == nil {
+            autoreleasepool {
+                let kokoro = sherpaOnnxOfflineTtsKokoroModelConfig(
+                    model: Models.path("voice.onnx"), voices: Models.path("voices.bin"), tokens: Models.path("tokens.txt"),
+                    dataDir: Models.path("espeak-ng-data"), lang: "en-gb-x-rp")
+                var config = sherpaOnnxOfflineTtsConfig(model: sherpaOnnxOfflineTtsModelConfig(kokoro: kokoro, numThreads: 4))
+                let made = SherpaOnnxOfflineTtsWrapper(config: &config)
+                if made.tts != nil { tts = made }
+            }
+        }
+        return tts != nil
+    }
+
+    func speak(_ text: String, as voice: VoiceChoice) -> [Float] {
+        guard let tts, !text.isEmpty else { return [] }
+        return autoreleasepool {
+            let audio = tts.generate(text: text, sid: voice.number, speed: voice.pace)
+            return audio.audio == nil ? [] : audio.samples
+        }
+    }
+}
+
+/// Speaks aloud. If the voice model can't load, falls back to an iOS British voice.
 @MainActor
 final class Voice {
     private let engine = AVAudioEngine()
@@ -17,7 +52,7 @@ final class Voice {
     private let eq = AVAudioUnitEQ(numberOfBands: 4)
     private let room = AVAudioUnitReverb()
     private let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
-    private var kokoro: KokoroAneManager?
+    private let synth = Synth()
     private let backup = AVSpeechSynthesizer()
     private(set) var isReady = false
     private var stopped = false
@@ -35,28 +70,24 @@ final class Voice {
         engine.connect(room, to: engine.mainMixerNode, format: format)
     }
 
-    func prepare() async throws {
-        guard kokoro == nil else { return }
-        let folder = try await KokoroAneResourceDownloader.ensureModels()
-        for voice in VoiceChoice.allCases {
-            let target = folder.appending(path: "\(voice.file).bin")
-            guard let source = Bundle.main.url(forResource: voice.file, withExtension: "bin") else { continue }
-            try? FileManager.default.removeItem(at: target)
-            try FileManager.default.copyItem(at: source, to: target)
-        }
-        let manager = KokoroAneManager(defaultVoice: VoiceChoice.warm.file)
-        try await manager.initialize()
-        kokoro = manager
-        isReady = true
+    func prepare() async -> Bool {
+        isReady = await synth.prepare()
+        return isReady
     }
 
+    /// Speaks the first sentence as soon as it's ready, preparing each next one while the last plays.
     func say(_ text: String, as voice: VoiceChoice) async {
         stopped = false
-        if let kokoro, let result = try? await kokoro.synthesizeDetailed(text: text, voice: voice.file, speed: voice.pace) {
+        let spoken = Spoken.text(text), synth = synth
+        guard isReady else { return await sayWithBackup(spoken) }
+        let sentences = Spoken.sentences(spoken)
+        guard var next = sentences.first.map({ s in Task { await synth.speak(s, as: voice) } }) else { return }
+        for i in sentences.indices {
+            let samples = await next.value
             guard !stopped else { return }
-            await play(result.samples)
-        } else {
-            await sayWithBackup(text)
+            if i + 1 < sentences.count { let s = sentences[i + 1]; next = Task { await synth.speak(s, as: voice) } }
+            if samples.isEmpty { await sayWithBackup(sentences[i]) } else { await play(samples) }
+            guard !stopped else { return }
         }
     }
 
@@ -72,7 +103,9 @@ final class Voice {
             let channel = buffer.floatChannelData?[0]
         else { return }
         buffer.frameLength = buffer.frameCapacity
-        for (i, s) in samples.enumerated() { channel[i] = max(-1, min(1, s)) }
+        // Bring every sentence to the same level, leaving room for the tone controls.
+        let gain = 0.6 / max(0.05, samples.reduce(0) { max($0, abs($1)) })
+        for (i, s) in samples.enumerated() { channel[i] = s * gain }
         do { if !engine.isRunning { try engine.start() } } catch {
             Store.log("voice engine: \(error.localizedDescription)")
             return
@@ -80,7 +113,7 @@ final class Voice {
         player.play()
         player.scheduleBuffer(buffer, completionHandler: nil)
         // Timed rather than waiting on a callback, which iOS can drop if the audio route changes.
-        let end = ContinuousClock.now + .seconds(Double(samples.count) / 24_000 + 0.25)
+        let end = ContinuousClock.now + .seconds(Double(samples.count) / 24_000 + 0.12)
         while ContinuousClock.now < end, !stopped { try? await Task.sleep(for: .milliseconds(50)) }
         player.stop()
         engine.pause()
