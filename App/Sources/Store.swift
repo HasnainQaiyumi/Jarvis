@@ -29,6 +29,9 @@ enum Store {
     /// Plain health notes (start, stop, battery) for the locked-phone test. Never contains speech.
     static func log(_ line: String) {
         let data = Data("\(Date.now.formatted(.iso8601)) \(line)\n".utf8)
+        if let size = try? FileManager.default.attributesOfItem(atPath: logFile.path)[.size] as? Int, size > 1_000_000,
+            let old = try? Data(contentsOf: logFile)
+        { try? old.suffix(500_000).write(to: logFile, options: .atomic) }
         if let h = try? FileHandle(forWritingTo: logFile) {
             defer { try? h.close() }
             _ = try? h.seekToEnd()

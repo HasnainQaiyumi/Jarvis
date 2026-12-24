@@ -35,11 +35,19 @@ jobs:
       - name: Test in the iPhone simulator
         run: |
           set -o pipefail
-          id=$(xcrun simctl list devices available -j | jq -r '[.devices[][]|select(.name|startswith("iPhone"))][-1].udid')
-          xcodebuild -project App/Alden.xcodeproj -scheme Alden -destination "id=$id" -derivedDataPath build-sim test > test.log 2>&1 || {
-              grep -E 'error: |Undefined symbol|failed|crashed' test.log | sed 's|.*/App/||' | cut -c1-600 | sort -u | head -9 | while read -r l; do echo "::error::$l"; done
+          id=$(xcrun simctl list devices available -j | jq -r '[.devices[][]|select(.name|test("iPhone.*Pro Max"))][-1].udid')
+          xcodebuild -project App/Alden.xcodeproj -scheme Alden -destination "id=$id" -derivedDataPath build-sim \
+            -resultBundlePath results.xcresult -parallel-testing-enabled NO test > test.log 2>&1 || {
+              grep -E 'error: |Undefined symbol|crashed' test.log | sed 's|.*/App/||' | cut -c1-600 | sort -u | head -9 | while read -r l; do echo "::error::$l"; done
               tail -80 test.log; exit 1; }
-          echo "::notice::$(grep -E "Test Case.*(passed|skipped)|Executed" test.log | sed -E "s/.*(AppTests )//" | sort -u | tr '\n' ' ' | cut -c1-900)"
+      - name: Collect screenshots
+        if: always()
+        run: |
+          mkdir -p report && cp *.log report/ || true
+          xcrun xcresulttool export attachments --path results.xcresult --output-path report/screens || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: test-report, path: report, retention-days: 14 }
       - name: Package for sideloading
         run: |
           app=build/Build/Products/Release-iphoneos/Alden.app

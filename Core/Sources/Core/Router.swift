@@ -49,7 +49,13 @@ public enum Router {
     /// Only a whole sentence ends a note, so "I need to end my notes with a joke" stays in the note.
     public static func isEndOfNote(_ s: String) -> Bool {
         let t = s.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        return match(t, #"^((ok|okay|right|and|alright),? )?(end|stop|finish|close|save|end of|that's the end of)( the| my| this| that)? (note|notes|dictation|note taking)( now| please)?$"#) != nil
+        return match(t, #"^((ok|okay|right|and|alright),? )?(end|stop|finish|close|save|end of|that's the end of)( the| my| this| that)? ?(note|notes|dictation|note taking)( now|,? please)?$"#) != nil
+    }
+
+    /// Said with the name while a note is open, so rougher hearing is safe: "Alden, and note".
+    public static func endsNoteWhenNamed(_ s: String) -> Bool {
+        let t = s.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        return isEndOfNote(t) || match(t, #"^(|stop|done|end|finish|save it|that's it|that's all|(end|ends|and|in|an) ?(the )?(note|notes|no|nod|now|load))$"#) != nil
     }
 
     /// Things a phone cannot know by itself. Questions about the owner's own life always stay on the phone.
@@ -70,7 +76,9 @@ public enum Router {
 public func yesOrNo(_ s: String) -> Bool? {
     let t = s.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
     if match(t, #"^(no|nope|don't|do not|cancel|stop|never ?mind|leave it|not now)\b"#) != nil { return false }
-    if match(t, #"^(yes|yeah|yep|sure|please do|do it|go ahead|go on|of course|okay|ok)\b"#) != nil { return true }
+    // The whole reply must agree: "okay, what's the weather" is not a yes.
+    let yes = "yes|yeah|yep|sure|please|please do|do it|do that|go ahead|go on|go for it|of course|okay|ok|that's fine|that's all right|forget it|forget them|forget them all"
+    if match(t, "^(\(yes))([, ]+(\(yes)))*$") != nil { return true }
     return nil
 }
 

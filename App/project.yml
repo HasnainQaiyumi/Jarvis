@@ -48,7 +48,17 @@ targets:
       base:
         SWIFT_VERSION: "6.0"
         GENERATE_INFOPLIST_FILE: YES
+  AldenScreens:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Screens]
+    dependencies:
+      - target: Alden
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   Alden:
-    build: { targets: { Alden: all, AldenTests: [test] } }
-    test: { targets: [AldenTests] }
+    build: { targets: { Alden: all, AldenTests: [test], AldenScreens: [test] } }
+    test: { targets: [AldenTests, AldenScreens] }

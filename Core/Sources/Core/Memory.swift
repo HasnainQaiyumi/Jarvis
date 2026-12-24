@@ -78,12 +78,27 @@ public final class Memory {
     }
 
     public func remove(ids: Set<UUID>) throws {
-        let kept = notes.filter { !ids.contains($0.id) }
+        try replace(with: notes.filter { !ids.contains($0.id) })
+    }
+
+    private func replace(with kept: [Note]) throws {
         var data = Data()
         for note in kept { data.append(try JSONEncoder().encode(note)); data.append(UInt8(ascii: "\n")) }
         try data.write(to: file, options: .atomic)
         notes = []; index = []
         kept.forEach(insert)
+    }
+
+    /// Adds memories from a backup, skipping ones already here. Returns how many were new.
+    @discardableResult public func restore(_ backup: Data) throws -> Int {
+        let decoder = JSONDecoder(), known = Set(notes.map(\.id))
+        let found = backup.split(separator: UInt8(ascii: "\n")).compactMap { try? decoder.decode(Note.self, from: Data($0)) }
+        guard !found.isEmpty || backup.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        let new = found.filter { !known.contains($0.id) }
+        guard !new.isEmpty else { return 0 }
+        let all = (notes + new).sorted { $0.date < $1.date }
+        try replace(with: all)
+        return new.count
     }
 
     public func removeAll() throws { try remove(ids: Set(notes.map(\.id))) }
@@ -116,17 +131,14 @@ public final class Memory {
 
     /// Dictated notes, newest first, each whole.
     public func dictated() -> [Recollection] {
-        var out: [Recollection] = [], i = 0
-        while i < notes.count {
-            guard notes[i].kind == .note else { i += 1; continue }
-            // Something else said mid-note is stored in between, so gather by session, not position.
-            let session = notes[i].session
-            if session == nil || !notes[..<i].contains(where: { $0.session == session }) {
-                out.append(Recollection(session == nil ? notes[i...i] : notes[i...].filter { $0.session == session }[...]))
-            }
-            i += 1
+        // Something else said mid-note is stored in between, so gather by session, not position.
+        var order: [UUID] = [], parts: [UUID: [Note]] = [:]
+        for n in notes where n.kind == .note {
+            let key = n.session ?? n.id
+            if parts[key] == nil { order.append(key) }
+            parts[key, default: []].append(n)
         }
-        return out.reversed()
+        return order.reversed().map { Recollection(parts[$0]![...]) }
     }
 
     private func joined(_ a: Int, _ b: Int) -> Bool {

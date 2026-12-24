@@ -244,3 +244,37 @@ struct SeededRandom {
         #expect(Spoken.sentences("One thing").count == 1); #expect(Spoken.sentences("").isEmpty)
     }
 }
+
+@Suite struct RobustnessTests {
+    @Test(arguments: [
+        ("olden what's the time", "what's the time"), ("All then, what's the time?", "what's the time?"), ("All done, what's the time?", "what's the time?"),
+        ("Hey all them take a note", "take a note"), ("Hay Alden take a note", "take a note"), ("Pay all them, take a note.", "take a note"),
+        ("Hold an end note", "end note"), ("Open end note", "end note"), ("Odin what was the time.", "what was the time"),
+    ]) func misheardName(_ said: String, _ want: String) { #expect(WakePhrase.command(in: said) == want || WakePhrase.command(in: said + "?") == want) }
+    @Test(arguments: ["All done!", "All then went home", "Open the window please", "All in all it was fine", "He also didn't call", "Hold an umbrella", "Or the other one"])
+    func notTheName(_ s: String) { #expect(WakePhrase.command(in: s) == nil) }
+
+    @Test(arguments: ["End note", "EndNote", "Endnotes", "Endnote.", "end the note, please"]) func endsNote(_ s: String) { #expect(Router.isEndOfNote(s)) }
+    @Test(arguments: ["and note", "ends now.", "and Nod", "done", ""]) func endsNamed(_ s: String) {
+        #expect(Router.endsNoteWhenNamed(s)); #expect(!Router.isEndOfNote(s))
+    }
+    /// "Okay" at the start of a new request must never confirm erasing something.
+    @Test func onlyAClearYesConfirms() {
+        for s in ["Okay, what's the weather", "Yes I was at the shop", "Sure is cold today", "ok so anyway"] { #expect(yesOrNo(s) == nil, "\(s)") }
+        for s in ["Yes, go ahead.", "Yes please", "okay", "Go ahead", "Yes, forget them all"] { #expect(yesOrNo(s) == true, "\(s)") }
+    }
+    @Test func backupRestoresWithoutDoubles() throws {
+        let dir = FileManager.default.temporaryDirectory, a = dir.appending(path: "\(UUID())"), b = dir.appending(path: "\(UUID())")
+        let old = try Memory(file: a); try old.add(Note(kind: .fact, text: "The boiler code is 4471")); try old.add(Note(kind: .note, text: "Line", session: UUID()))
+        let new = try Memory(file: b); try new.add(Note(kind: .fact, text: "Something newer"))
+        let backup = try Data(contentsOf: a)
+        #expect(try new.restore(backup) == 2); #expect(try new.restore(backup) == 0)
+        #expect(try Memory(file: b).notes.count == 3); #expect(new.recall("boiler code").first?.text.contains("4471") == true)
+        #expect(throws: (any Error).self) { try new.restore(Data("not a backup".utf8)) }
+        #expect(new.notes.count == 3)
+    }
+    @Test func voiceCheckStrictness() throws {
+        let g = try VoiceGate(samples: Array(repeating: [1, 2, 3], count: 4))
+        #expect(g.adjusted(by: 0.08).threshold > g.threshold); #expect(g.adjusted(by: -1).threshold == 0.42)
+    }
+}

@@ -20,6 +20,8 @@ final class Assistant {
     /// Sentences saved so far in the note being dictated, or nil when not taking one.
     private(set) var noteLength: Int?
     private(set) var ignoredVoices = 0
+    /// Why it didn't answer when its name was said.
+    private(set) var hint: String?
     private(set) var gate = Store.loadGate()
     private(set) var memoryVersion = 0
     private(set) var enrolCount = 0
@@ -28,19 +30,26 @@ final class Assistant {
     var voiceChoice: VoiceChoice { didSet { defaults.set(voiceChoice.rawValue, forKey: "voice") } }
     /// Learn from what the owner says even when not addressing the assistant.
     var learns: Bool { didSet { defaults.set(learns, forKey: "learns") } }
+    /// -1 relaxed, 0 normal, 1 strict.
+    var strictness: Int { didSet { defaults.set(strictness, forKey: "strictness") } }
     var allowOnline: Bool { didSet { defaults.set(allowOnline, forKey: "online") } }
 
     static let enrolTarget = 8
 
     @ObservationIgnored private let defaults = UserDefaults.standard
-    @ObservationIgnored private let ears = Ears()
-    @ObservationIgnored private let voice = Voice()
+    @ObservationIgnored let ears = Ears()
+    @ObservationIgnored let voice = Voice()
+    // Replaced in tests.
+    @ObservationIgnored var useMicrophone = true
+    @ObservationIgnored var onlineBrain = OnlineBrain()
+    @ObservationIgnored var think: (String, [Recollection], [Note]) async -> String = { await Brain().think($0, memories: $1, recent: $2) }
     @ObservationIgnored private let prints = VoiceprintReader()
     @ObservationIgnored private var memory: Memory?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
     @ObservationIgnored private var followUpUntil = Date.distantPast
     @ObservationIgnored private var question: Question?
+    @ObservationIgnored private var questionUntil = Date.distantPast
     @ObservationIgnored private var enrolSamples: [[Float]]?
     @ObservationIgnored private var noteSession: UUID?
     @ObservationIgnored private var starting = false
@@ -48,6 +57,7 @@ final class Assistant {
     private init() {
         voiceChoice = VoiceChoice(rawValue: UserDefaults.standard.string(forKey: "voice") ?? "") ?? .warm
         learns = UserDefaults.standard.object(forKey: "learns") as? Bool ?? true
+        strictness = UserDefaults.standard.integer(forKey: "strictness")
         allowOnline = UserDefaults.standard.object(forKey: "online") as? Bool ?? true
         watchForInterruptions()
     }
@@ -61,6 +71,7 @@ final class Assistant {
     func start() async {
         guard gate != nil || isEnrolling else { return }
         wanted = true
+        if !isEnrolling { defaults.set(true, forKey: "on") }
         guard !starting, state == .off || !ears.isRunning else { return }
         starting = true; defer { starting = false }
         do {
@@ -70,8 +81,8 @@ final class Assistant {
             // Without the voice model it can still talk, using an iOS voice.
             if await !voice.prepare() { Store.log("voice model did not load") }
             guard wanted else { state = .off; return }
-            let names = [Core.Character.name] + (memory?.people().map(\.name) ?? [])
-            let heard = try await ears.start(names: names)
+            let names = Core.Character.expectedPhrases + (memory?.people().map(\.name) ?? [])
+            let heard = try await ears.start(names: names, microphone: useMicrophone)
             // Stopped while starting: the microphone must not stay on.
             guard wanted else { await ears.stop(); state = .off; return }
             state = .listening
@@ -82,6 +93,7 @@ final class Assistant {
                 self?.streamEnded()
             }
             startHeartbeat()
+            if useMicrophone { await Watchdog.askPermission(); Watchdog.alive() }
         } catch {
             Store.log("start failed: \(error.localizedDescription)")
             state = .problem(error.localizedDescription)
@@ -90,7 +102,9 @@ final class Assistant {
 
     func stop() async {
         wanted = false
-        enrolSamples = nil
+        defaults.set(false, forKey: "on")
+        Watchdog.stop()
+        enrolSamples = nil; question = nil; hint = nil
         endNote()
         loop?.cancel(); heartbeat?.cancel()
         voice.stop()
@@ -101,6 +115,12 @@ final class Assistant {
     }
 
     func hush() { voice.stop() }
+
+    /// Opening the app picks up where it left off, including after iOS closed it or a call took the microphone.
+    func cameToFront() async {
+        guard gate != nil, !isEnrolling, defaults.bool(forKey: "on"), !ears.isRunning, state != .speaking else { return }
+        await start()
+    }
 
     // MARK: Learning the owner's voice
 
@@ -133,15 +153,15 @@ final class Assistant {
 
     // MARK: Hearing
 
-    private func handle(_ heard: Heard) async {
+    func handle(_ heard: Heard) async {
         if isEnrolling { return await enrol(heard) }
-        guard let gate else { return }
+        guard let gate = gate?.adjusted(by: Float(strictness) * 0.07) else { return }
         let print = await prints.read(heard.samples)
         if let noteSession {
             // Whoever is clearly someone else is dropped; a mumbled or very short sentence is kept.
             if let print, !gate.mayBeOwner(print) { ignoredVoices += 1; return }
             let command = WakePhrase.command(in: heard.text)
-            if Router.isEndOfNote(heard.text) || command.map({ ["", "stop", "done", "that's it", "that's all", "finish", "end", "save it"].contains($0.lowercased()) || Router.isEndOfNote($0) }) == true {
+            if Router.isEndOfNote(heard.text) || command.map(Router.endsNoteWhenNamed) == true {
                 let count = noteLength ?? 0
                 endNote()
                 return await speak(count == 0 ? "Nothing to save, so I've left it." : "Saved, word for word.")
@@ -157,8 +177,12 @@ final class Assistant {
         guard let print, gate.isOwner(print) else {
             // Someone else, or too short to tell. The words and the sound are dropped here.
             ignoredVoices += 1
+            if WakePhrase.command(in: heard.text) != nil {
+                hint = print == nil ? "That was too short for me to be sure it was you." : "I heard my name, but it didn't sound like you."
+            }
             return
         }
+        hint = nil
         let inConversation = Date.now < followUpUntil
         guard let request = WakePhrase.command(in: heard.text) ?? (inConversation ? heard.text : nil) else {
             if learns, heard.text.split(separator: " ").count >= 4 { remember(.init(kind: .heard, text: heard.text)) }
@@ -175,7 +199,7 @@ final class Assistant {
     private func endNote() { noteSession = nil; noteLength = nil }
 
     private func answer(_ request: String) async -> String? {
-        if let question {
+        if let question, Date.now < questionUntil {
             self.question = nil
             switch (question, yesOrNo(request)) {
             case (.forget(let ids), true?):
@@ -186,6 +210,8 @@ final class Assistant {
             }
         }
 
+        question = nil
+        questionUntil = .now + 45
         switch Router.route(request) {
         case .greet: return ["Yes?", "I'm here.", "Go ahead."].randomElement()
         case .dismiss: followUpUntil = .distantPast; return nil
@@ -212,7 +238,7 @@ final class Assistant {
         case .online(let q): return await online(q)
         case .think(let q):
             let found = memory?.recall(q, related: Thesaurus.related(to: q)) ?? []
-            let reply = await Brain().think(q, memories: found, recent: memory?.notes.filter { $0.kind == .talk }.suffix(4) ?? [])
+            let reply = await think(q, found, memory?.notes.filter { $0.kind == .talk }.suffix(4) ?? [])
             guard !Core.Character.wantsOnline(reply) else {
                 guard allowOnline, Keychain.claudeKey != nil else { return "That's beyond what I can work out offline." }
                 question = .goOnline(q)
@@ -228,7 +254,7 @@ final class Assistant {
         guard allowOnline else { return "That needs the internet, and you've told me to stay offline." }
         guard let key = Keychain.claudeKey else { return "That needs the internet. Add a Claude key in Settings and I'll ask." }
         do {
-            let reply = try await OnlineBrain().ask(q, key: key)
+            let reply = try await onlineBrain.ask(q, key: key)
             remember(.init(kind: .talk, text: q, reply: reply))
             return reply
         } catch { return OnlineBrain.explain(error) }
@@ -260,6 +286,15 @@ final class Assistant {
     }
     func dictated() -> [Recollection] { _ = memoryVersion; return memory?.dictated() ?? [] }
     func people() -> [Person] { _ = memoryVersion; return memory?.people() ?? [] }
+    func restore(from file: URL) throws -> Int {
+        openMemory()
+        let open = file.startAccessingSecurityScopedResource()
+        defer { if open { file.stopAccessingSecurityScopedResource() } }
+        guard let memory else { throw CocoaError(.fileReadUnknown) }
+        let added = try memory.restore(Data(contentsOf: file))
+        memoryVersion += 1
+        return added
+    }
     func forget(_ ids: Set<UUID>) { try? memory?.remove(ids: ids); memoryVersion += 1 }
     func forgetEverything() { try? memory?.removeAll(); memoryVersion += 1 }
 
@@ -273,6 +308,7 @@ final class Assistant {
                 guard let self else { return }
                 let place = UIApplication.shared.applicationState == .active ? "front" : "background"
                 Store.log("alive \(place) engine=\(self.ears.isRunning) battery=\(Int(UIDevice.current.batteryLevel * 100))%")
+                if self.ears.isRunning, self.useMicrophone { Watchdog.alive() }
                 if self.wanted, !self.ears.isRunning, self.state != .speaking { await self.restart("engine had stopped") }
                 try? await Task.sleep(for: .seconds(60))
             }
@@ -307,3 +343,34 @@ final class Assistant {
         }
     }
 }
+
+#if DEBUG
+/// Fixed moments for screenshots.
+extension Assistant {
+    func show(_ scene: String) {
+        memory = try? Memory(file: Store.folder.appending(path: "demo-\(UUID()).jsonl"))
+        let s = UUID(), day = Date.now.addingTimeInterval(-86_400)
+        for (i, t) in ["Right, so I finally got hold of the plumber.", "He said it'll be £485 and he can come on the ninth of January, but only before eleven.",
+            "The tile shop wants a deposit of £200."].enumerated() { try? memory?.add(Note(kind: .note, text: t, session: s, date: day.addingTimeInterval(Double(i) * 6))) }
+        try? memory?.add(Note(kind: .fact, text: "My sister Sara likes her coffee black"))
+        try? memory?.add(Note(kind: .talk, text: "What did the plumber quote me?", reply: "£485, and he can come on the ninth of January before eleven."))
+        memoryVersion += 1
+        gate = scene.hasPrefix("enrol") ? nil : try? VoiceGate(samples: Array(repeating: [1, 2, 3], count: 4))
+        wanted = !["off", "enrol"].contains(scene)
+        state = wanted ? .listening : .off
+        switch scene {
+        case "answer":
+            state = .speaking
+            lastHeard = "What did the plumber quote me?"
+            lastReply = "£485, and he can come on the ninth of January, but only before eleven."
+            lastSource = memory?.dictated().first
+        case "note": noteLength = 14
+        case "hint": hint = "I heard my name, but it didn't sound like you."
+        case "problem": state = .problem(Ears.Problem.noMicrophone.localizedDescription)
+        case "preparing": state = .preparing("Waking up")
+        case "enrol2": enrolSamples = []; enrolCount = 3; enrolProblem = "A little longer, please. Read the whole sentence."
+        default: break
+        }
+    }
+}
+#endif

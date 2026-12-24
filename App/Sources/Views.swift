@@ -10,12 +10,17 @@ extension Color {
 
 struct RootView: View {
     @Environment(Assistant.self) private var assistant
+    @Environment(\.scenePhase) private var phase
     var body: some View {
         ZStack {
             Color.ink.ignoresSafeArea()
             if assistant.gate == nil || assistant.isEnrolling { EnrolView() } else { HomeView() }
         }
         .tint(.amber)
+        .onChange(of: phase, initial: true) { if phase == .active { Task { await assistant.cameToFront() } } }
+        #if DEBUG
+        .onAppear { if let scene = UserDefaults.standard.string(forKey: "scene") { assistant.show(scene) } }
+        #endif
     }
 }
 
@@ -71,7 +76,12 @@ struct HomeView: View {
     private func open(_ s: Screen) { Task { if await unlock() { screen = s } } }
 
     private func unlock() async -> Bool {
-        (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Open your private notes")) ?? false
+        #if DEBUG
+        if UserDefaults.standard.string(forKey: "scene") != nil { return true }
+        #endif
+        do { return try await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Open your private notes") } catch LAError.passcodeNotSet {
+            return true  // A phone with no passcode has nothing to check against.
+        } catch { return false }
     }
 
     private var buttonTitle: String {
@@ -80,7 +90,7 @@ struct HomeView: View {
     }
     private var status: String {
         if let n = assistant.noteLength, assistant.state == .listening {
-            return "Taking a note: \(n) \(n == 1 ? "sentence" : "sentences") saved. Say “end note” to finish."
+            return assistant.hint ?? "Taking a note: \(n) \(n == 1 ? "sentence" : "sentences") saved. Say “end note” to finish."
         }
         return general
     }
@@ -88,7 +98,7 @@ struct HomeView: View {
         switch assistant.state {
         case .off: "Not listening"
         case .preparing(let what): what + "…"
-        case .listening: "Listening. Say “\(Core.Character.name)” and ask."
+        case .listening: assistant.hint ?? "Listening. Say “\(Core.Character.name)” and ask."
         case .thinking: "Thinking…"
         case .speaking: "Speaking"
         case .problem(let what): what
@@ -237,6 +247,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var key = ""
     @State private var hasKey = Keychain.claudeKey != nil
+    @State private var choosing = false
+    @State private var restored: String?
 
     var body: some View {
         @Bindable var a = assistant
@@ -246,8 +258,14 @@ struct SettingsView: View {
                 Button("Hear it") { Task { await assistant.speak("Good evening. Everything is in order, which I find mildly suspicious.") } }
                     .disabled(!assistant.isOn)
                 Button("Teach my voice again") { dismiss(); Task { await assistant.beginEnrolment() } }
+                Picker("Voice check", selection: $a.strictness) { Text("Relaxed").tag(-1); Text("Normal").tag(0); Text("Strict").tag(1) }
                 LabeledContent("Other voices ignored", value: "\(assistant.ignoredVoices)")
             }
+            Section {
+                ShareLink("Back up memories", item: Store.memoryFile).disabled(!FileManager.default.fileExists(atPath: Store.memoryFile.path))
+                Button("Restore a backup") { choosing = true }
+                if let restored { Text(restored).foregroundStyle(.secondary) }
+            } header: { Text("Backup") } footer: { Text("Deleting the app deletes its memories, so save a copy now and then. Anyone with the backup file can read it.") }
             Section {
                 Toggle("Learn from what I say", isOn: $a.learns)
             } footer: { Text("Saves your own sentences as text. Other people's words and all sound are thrown away.") }
@@ -264,6 +282,12 @@ struct SettingsView: View {
                 if let problem = Brain.problem { Text(problem).foregroundStyle(Color.amber) } else { Text("Offline thinking is ready") }
                 if FileManager.default.fileExists(atPath: Store.logFile.path) { ShareLink("Share health log", item: Store.logFile) }
             } header: { Text("Health") } footer: { Text("The log holds times, battery and errors. It never contains speech.") }
+        }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
+            do {
+                let n = try assistant.restore(from: result.get())
+                restored = n == 0 ? "Everything in that backup is already here." : "Restored \(n) memories."
+            } catch { restored = "That file isn't an Alden backup." }
         }
         .navigationTitle("Settings")
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }

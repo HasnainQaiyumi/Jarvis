@@ -10,6 +10,7 @@ struct Heard: Sendable {
 
 /// Receives microphone buffers on the audio thread, keeps the last 30 seconds in memory, and feeds
 /// the speech recogniser. While muted nothing is kept, so the assistant never hears itself.
+/// In a quiet room nothing is passed on at all, which saves most of the battery.
 final class MicTap: @unchecked Sendable {
     private let lock = NSLock()
     private let toRecogniser: AVAudioConverter
@@ -21,7 +22,12 @@ final class MicTap: @unchecked Sendable {
     private var dropped = 0
     private var muted = false
     private var level: Float = 0
-    private var lastSound = Date.distantPast
+    /// Seconds of sound received, and when the last loud part was. Counted in audio, not clock time.
+    private var clock = 0.0
+    private var lastSound = -100.0
+    /// The room's own noise level, learned as it goes.
+    private var room: Float = 0.002
+    private var waiting: [(AVAudioPCMBuffer, [Float])] = []
 
     init?(input: AVAudioFormat, recogniser: AVAudioFormat, output: AsyncStream<AnalyzerInput>.Continuation) {
         guard let a = AVAudioConverter(from: input, to: recogniser),
@@ -36,17 +42,33 @@ final class MicTap: @unchecked Sendable {
             let data = small.floatChannelData?[0],
             let forRecogniser = Self.convert(buffer, with: toRecogniser, to: recogniserFormat)
         else { return }
-        let new = UnsafeBufferPointer(start: data, count: Int(small.frameLength))
-        ring.append(contentsOf: new)
-        if ring.count > 16_000 * 40 { let cut = ring.count - 16_000 * 30; ring.removeFirst(cut); dropped += cut }
+        let new = Array(UnsafeBufferPointer(start: data, count: Int(small.frameLength)))
+        clock += Double(new.count) / 16_000
         level = (new.reduce(0) { $0 + $1 * $1 } / Float(max(1, new.count))).squareRoot()
-        if level > 0.008 { lastSound = .now }
-        output.yield(AnalyzerInput(buffer: forRecogniser))
+        // Falls quickly to the quiet between words, climbs slowly, so long speech isn't taken for noise.
+        room = level < room ? room * 0.7 + level * 0.3 : min(room * 1.003, 0.01)
+        if level > max(0.003, room * 2.5) { lastSound = clock }
+
+        waiting.append((forRecogniser, new))
+        guard clock - lastSound < 1.5 else {
+            // Quiet: hold only the last half second, so the start of the next word isn't cut off.
+            while waiting.reduce(0, { $0 + $1.1.count }) > 8_000 { waiting.removeFirst() }
+            return
+        }
+        for (buffer, samples) in waiting {
+            ring.append(contentsOf: samples)
+            output.yield(AnalyzerInput(buffer: buffer))
+        }
+        waiting = []
+        if ring.count > 16_000 * 40 { let cut = ring.count - 16_000 * 30; ring.removeFirst(cut); dropped += cut }
     }
 
-    func setMuted(_ on: Bool) { lock.withLock { muted = on; if on { level = 0 } } }
+    func setMuted(_ on: Bool) { lock.withLock { muted = on; if on { level = 0; waiting = [] } } }
     var loudness: Float { lock.withLock { level } }
-    var quietFor: TimeInterval { lock.withLock { Date.now.timeIntervalSince(lastSound) } }
+    var quietFor: TimeInterval { lock.withLock { clock - lastSound } }
+
+    /// Seconds passed on to the recogniser, for tests.
+    var heard: Double { lock.withLock { Double(dropped + ring.count) / 16_000 } }
 
     func samples(from start: Double, to end: Double) -> [Float] {
         lock.withLock {
@@ -90,10 +112,13 @@ final class Ears {
     private var tasks: [Task<Void, Never>] = []
     private(set) var tap: MicTap?
     private var pending = false
+    private var usesMicrophone = true
 
-    func start(names: [String]) async throws -> AsyncStream<Heard> {
+    /// With `microphone` off, sound comes from `hear(_:)` instead, so tests can play a voice in.
+    func start(names: [String], microphone: Bool = true) async throws -> AsyncStream<Heard> {
         await stop()
-        guard await AVAudioApplication.requestRecordPermission() else { throw Problem.noMicrophone }
+        usesMicrophone = microphone
+        if microphone { guard await AVAudioApplication.requestRecordPermission() else { throw Problem.noMicrophone } }
         var chosen = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-GB"))
         if chosen == nil { chosen = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
         guard let locale = chosen else { throw Problem.noLanguage }
@@ -104,14 +129,19 @@ final class Ears {
         }
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { throw Problem.noLanguage }
 
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
-        try session.setActive(true)
-
         let (inputs, feed) = AsyncStream.makeStream(of: AnalyzerInput.self)
-        let mic = engine.inputNode.outputFormat(forBus: 0)
+        var mic = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
+        if microphone {
+            let session = AVAudioSession.sharedInstance()
+            // Always the iPhone's own microphone: using a headset's would turn all its music to phone-call quality.
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP, .mixWithOthers])
+            // Otherwise iOS silences every vibration and keyboard tap while the microphone is on.
+            try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+            try session.setActive(true)
+            mic = engine.inputNode.outputFormat(forBus: 0)
+        }
         guard mic.sampleRate > 0, let tap = MicTap(input: mic, recogniser: format, output: feed) else { throw Problem.audio }
-        Self.install(tap, on: engine.inputNode, format: mic)
+        if microphone { Self.install(tap, on: engine.inputNode, format: mic) }
         self.tap = tap
 
         let analyzer = SpeechAnalyzer(modules: [transcriber])
@@ -120,8 +150,10 @@ final class Ears {
         try await analyzer.setContext(context)
         try await analyzer.start(inputSequence: inputs)
         self.analyzer = analyzer
-        engine.prepare()
-        do { try engine.start() } catch { await stop(); throw Problem.audio }
+        if microphone {
+            engine.prepare()
+            do { try engine.start() } catch { await stop(); throw Problem.audio }
+        }
 
         let (heard, out) = AsyncStream.makeStream(of: Heard.self)
         tasks.append(Task { [weak self] in
@@ -152,14 +184,14 @@ final class Ears {
     func stop() async {
         tasks.forEach { $0.cancel() }
         tasks = []
-        if tap != nil { engine.inputNode.removeTap(onBus: 0) }
-        engine.stop()
+        if tap != nil, usesMicrophone { engine.inputNode.removeTap(onBus: 0) }
+        if usesMicrophone { engine.stop() }
         tap = nil; pending = false
         await analyzer?.cancelAndFinishNow()
         analyzer = nil
     }
 
-    var isRunning: Bool { engine.isRunning }
+    var isRunning: Bool { usesMicrophone ? engine.isRunning : tap != nil }
 
     /// Outside the main actor on purpose: the block runs on the audio thread.
     nonisolated private static func install(_ tap: MicTap, on node: AVAudioInputNode, format: AVAudioFormat) {

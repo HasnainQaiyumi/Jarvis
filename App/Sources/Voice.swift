@@ -35,10 +35,12 @@ actor Synth {
         return tts != nil
     }
 
-    func speak(_ text: String, as voice: VoiceChoice) -> [Float] {
+    func speak(_ text: String, as voice: VoiceChoice) -> [Float] { speak(text, number: voice.number, pace: voice.pace) }
+
+    func speak(_ text: String, number: Int, pace: Float) -> [Float] {
         guard let tts, !text.isEmpty else { return [] }
         return autoreleasepool {
-            let audio = tts.generate(text: text, sid: voice.number, speed: voice.pace)
+            let audio = tts.generate(text: text, sid: number, speed: pace)
             return audio.audio == nil ? [] : audio.samples
         }
     }
@@ -56,6 +58,8 @@ final class Voice {
     private let backup = AVSpeechSynthesizer()
     private(set) var isReady = false
     private var stopped = false
+    /// Tests prepare the speech but don't play it.
+    var silent = false
 
     init() {
         let bands: [(AVAudioUnitEQFilterType, Float, Float)] = [(.highPass, 65, 0), (.parametric, 140, 3), (.parametric, 380, -2), (.parametric, 3_400, 2.2)]
@@ -98,7 +102,7 @@ final class Voice {
     }
 
     private func play(_ samples: [Float]) async {
-        guard !samples.isEmpty,
+        guard !samples.isEmpty, !silent,
             let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
             let channel = buffer.floatChannelData?[0]
         else { return }
@@ -120,6 +124,7 @@ final class Voice {
     }
 
     private func sayWithBackup(_ text: String) async {
+        guard !silent else { return }
         let u = AVSpeechUtterance(string: text)
         u.voice = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == "en-GB" }.max { $0.quality.rawValue < $1.quality.rawValue }
             ?? AVSpeechSynthesisVoice(language: "en-GB")

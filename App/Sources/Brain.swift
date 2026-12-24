@@ -95,6 +95,8 @@ struct Brain {
 
 /// Asks Claude. Sends the question and nothing else: no memories, names or past conversations.
 struct OnlineBrain {
+    var network = URLSession.shared
+
     func ask(_ question: String, key: String) async throws -> String {
         var paused: [Data] = []
         for _ in 0..<3 {
@@ -102,7 +104,7 @@ struct OnlineBrain {
             request.httpMethod = "POST"
             Claude.headers(key: key).forEach { request.setValue($1, forHTTPHeaderField: $0) }
             request.httpBody = try Claude.body(question: question, pausedContent: paused)
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await network.data(for: request)
             switch try Claude.read(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0) {
             case .text(let answer): return answer
             case .declined: return "I asked, and was politely refused."

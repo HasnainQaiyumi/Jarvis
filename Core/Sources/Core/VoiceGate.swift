@@ -26,6 +26,13 @@ public struct VoiceGate: Codable, Sendable, Equatable {
         return Self.cosine(u, print)
     }
 
+    /// The owner's choice in Settings: above zero is stricter, below is more forgiving.
+    public func adjusted(by amount: Float) -> VoiceGate {
+        var g = self
+        g.threshold = min(0.75, max(0.42, threshold + amount))
+        return g
+    }
+
     /// Looser check for note mode, which the owner has started: only drops voices that are clearly not theirs,
     /// so a mumbled detail is not lost.
     public func mayBeOwner(_ embedding: [Float]) -> Bool { score(embedding) >= threshold - 0.1 }
