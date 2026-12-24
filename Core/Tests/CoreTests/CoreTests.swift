@@ -276,5 +276,9 @@ struct SeededRandom {
     @Test func voiceCheckStrictness() throws {
         let g = try VoiceGate(samples: Array(repeating: [1, 2, 3], count: 4))
         #expect(g.adjusted(by: 0.08).threshold > g.threshold); #expect(g.adjusted(by: -1).threshold == 0.42)
+        // A score of about 0.5 passes only for a very short phrase.
+        let so: [Float] = [3, -0.35, 1.3]
+        #expect(g.score(so) > 0.48 && g.score(so) < 0.54)
+        #expect(g.isOwner(so, seconds: 1)); #expect(!g.isOwner(so, seconds: 2)); #expect(!g.isOwner(so, seconds: 5))
     }
 }

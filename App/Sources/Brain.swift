@@ -71,10 +71,9 @@ struct Brain {
     }
 
     func think(_ request: String, memories: [Recollection], recent: [Note]) async -> String {
-        if let problem = Self.problem {
-            // Without the thinking model it can still find and read out what was said.
-            return memories.first.map { "You said: \($0.text)" } ?? problem
-        }
+        // Without the thinking model it can still find and read out what was said.
+        let said = memories.first.map { "You said: \($0.text)" }
+        if let problem = Self.problem { return said ?? problem }
         for size in [7_000, 2_500] {
             let session = LanguageModelSession(tools: [LoanTool(), SavingsTool(), SumTool()], instructions: Character.instructions)
             do {
@@ -83,13 +82,13 @@ struct Brain {
             } catch LanguageModelSession.GenerationError.exceededContextWindowSize {
                 continue  // try again with fewer memories
             } catch LanguageModelSession.GenerationError.guardrailViolation {
-                return "That one I'm not able to help with offline."
+                return said ?? "That one I'm not able to help with offline."
             } catch {
                 Store.log("brain error: \(error.localizedDescription)")
-                return "I lost my train of thought. Would you ask me again?"
+                return said ?? "I lost my train of thought. Would you ask me again?"
             }
         }
-        return "That's rather a lot at once. Could you ask it more simply?"
+        return said ?? "That's rather a lot at once. Could you ask it more simply?"
     }
 }
 

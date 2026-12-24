@@ -128,7 +128,9 @@ final class Voice {
         let u = AVSpeechUtterance(string: text)
         u.voice = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == "en-GB" }.max { $0.quality.rawValue < $1.quality.rawValue }
             ?? AVSpeechSynthesisVoice(language: "en-GB")
+        #if os(iOS)
         backup.usesApplicationAudioSession = true
+        #endif
         backup.speak(u)
         try? await Task.sleep(for: .milliseconds(300))
         while backup.isSpeaking, !stopped { try? await Task.sleep(for: .milliseconds(100)) }

@@ -30,47 +30,51 @@ struct HomeView: View {
     enum Screen: String, Identifiable { case memory, settings; var id: String { rawValue } }
 
     var body: some View {
-        VStack(spacing: 28) {
+        VStack(spacing: 16) {
             HStack {
-                Button("Memory", systemImage: "book.closed") { open(.memory) }
+                Button("Memory", systemImage: "book.closed") { open(.memory) }.frame(width: 48, height: 48)
                 Spacer()
-                Button("Settings", systemImage: "slider.horizontal.3") { open(.settings) }
+                Button("Settings", systemImage: "slider.horizontal.3") { open(.settings) }.frame(width: 48, height: 48)
             }
-            .labelStyle(.iconOnly).font(.title3).foregroundStyle(.white.opacity(0.75))
-            Spacer()
-            VoiceLine().frame(height: 150)
-            Text(status).font(.headline).foregroundStyle(.white.opacity(0.75)).multilineTextAlignment(.center)
-            VStack(spacing: 12) {
-                if !assistant.lastHeard.isEmpty { Text(assistant.lastHeard).font(.body).foregroundStyle(.white.opacity(0.6)) }
-                if !assistant.lastReply.isEmpty { Text(assistant.lastReply).font(.system(.title3, design: .serif)).foregroundStyle(.white) }
-                if let source = assistant.lastSource {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Your words, \(source.date.formatted(.dateTime.weekday().day().month().hour().minute()))")
-                                .font(.caption).foregroundStyle(Color.amber)
-                            Text(source.text).font(.callout).foregroundStyle(.white.opacity(0.85)).textSelection(.enabled)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading).multilineTextAlignment(.leading).padding(14)
+            .labelStyle(.iconOnly).font(.title2).foregroundStyle(.white.opacity(0.8)).padding(.horizontal, -12)
+            GeometryReader { space in
+                ScrollView {
+                    VStack(spacing: 22) {
+                        VoiceLine().frame(height: 140)
+                        Text(status).font(.headline).foregroundStyle(.white.opacity(0.8))
+                        if quiet { suggestions }
+                        if !assistant.lastHeard.isEmpty { Text(assistant.lastHeard).foregroundStyle(.white.opacity(0.65)) }
+                        if !assistant.lastReply.isEmpty { Text(assistant.lastReply).font(.system(.title2, design: .serif)).foregroundStyle(.white) }
+                        if let source = assistant.lastSource { SourceCard(source: source) }
                     }
-                    .frame(maxHeight: 170).background(Color.panel, in: .rect(cornerRadius: 14))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: space.size.height)
                 }
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .multilineTextAlignment(.center).frame(maxWidth: .infinity)
-            Spacer()
-            Button {
-                Task {
-                    if assistant.state == .speaking { assistant.hush() } else if assistant.isOn { await assistant.stop() } else { await assistant.start() }
-                }
-            } label: {
-                Text(buttonTitle).font(.headline).frame(maxWidth: .infinity).padding(.vertical, 16)
-                    .background(assistant.isOn ? Color.panel : Color.amber, in: .rect(cornerRadius: 16))
-                    .foregroundStyle(assistant.isOn ? Color.white : Color.ink)
+            if assistant.isOn, assistant.state == .listening {
+                BigButton(title: assistant.noteLength == nil ? "Take a note" : "End note", filled: assistant.noteLength != nil) { await assistant.toggleNote() }
+            }
+            if case .problem = assistant.state {
+                BigButton(title: "Open iPhone Settings", filled: false) { if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) } }
+            }
+            BigButton(title: buttonTitle, filled: !assistant.isOn || problem) {
+                if assistant.state == .speaking { assistant.hush() } else if assistant.isOn, !problem { await assistant.stop() } else { await assistant.start() }
             }
         }
-        .padding(24)
+        .padding(.horizontal, 24).padding(.vertical, 12)
         .sheet(item: $screen) { s in
             NavigationStack { if s == .memory { MemoryView() } else { SettingsView() } }.preferredColorScheme(.dark)
         }
+    }
+
+    private var quiet: Bool { assistant.state == .listening && assistant.noteLength == nil && assistant.lastReply.isEmpty && assistant.hint == nil }
+    private var problem: Bool { if case .problem = assistant.state { true } else { false } }
+    private var suggestions: some View {
+        VStack(spacing: 8) {
+            ForEach(["“Alden, remember my car is on level three”", "“Alden, what did I say yesterday?”", "“Alden, 250,000 loan at 5% over 30 years”"], id: \.self) { Text($0) }
+        }
+        .font(.system(.body, design: .serif)).foregroundStyle(.white.opacity(0.6))
     }
 
     private func open(_ s: Screen) { Task { if await unlock() { screen = s } } }
@@ -86,6 +90,7 @@ struct HomeView: View {
 
     private var buttonTitle: String {
         if assistant.state == .speaking { return "Stop talking" }
+        if problem { return "Try again" }
         return assistant.isOn ? "Stop listening" : "Start listening"
     }
     private var status: String {
@@ -103,6 +108,32 @@ struct HomeView: View {
         case .speaking: "Speaking"
         case .problem(let what): what
         }
+    }
+}
+
+struct BigButton: View {
+    let title: String
+    let filled: Bool
+    let action: () async -> Void
+    var body: some View {
+        Button { Task { await action() } } label: {
+            Text(title).font(.headline).frame(maxWidth: .infinity).padding(.vertical, 16)
+                .background(filled ? Color.amber : Color.panel, in: .rect(cornerRadius: 16))
+                .foregroundStyle(filled ? Color.ink : Color.white)
+        }
+    }
+}
+
+/// The owner's own words behind an answer.
+struct SourceCard: View {
+    let source: Recollection
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Your words, \(source.date.formatted(.dateTime.weekday().day().month().hour().minute()))").font(.footnote).foregroundStyle(Color.amber)
+            Text(source.text).font(.callout).foregroundStyle(.white.opacity(0.9)).textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).multilineTextAlignment(.leading).padding(14)
+        .background(Color.panel, in: .rect(cornerRadius: 14))
     }
 }
 
@@ -152,26 +183,30 @@ struct EnrolView: View {
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Text("Teach \(Core.Character.name) your voice").font(.system(.largeTitle, design: .serif))
-            Text("Read each sentence aloud in your normal voice, somewhere quiet. The first time may fetch Apple's speech files, so use Wi-Fi.")
-                .foregroundStyle(.white.opacity(0.7))
-            Spacer()
-            if assistant.isEnrolling {
-                switch assistant.state {
-                case .preparing(let what): ProgressView(what + "…")
-                case .problem(let what): Text(what).foregroundStyle(Color.amber)
-                default:
-                    Text(lines[min(assistant.enrolCount, lines.count - 1)]).font(.system(.title, design: .serif))
-                    ProgressView(value: Double(assistant.enrolCount), total: Double(Assistant.enrolTarget))
-                    Text(assistant.enrolProblem ?? "\(assistant.enrolCount) of \(Assistant.enrolTarget)").foregroundStyle(.white.opacity(0.7))
+        VStack(spacing: 16) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    Text("Teach \(Core.Character.name) your voice").font(.system(.largeTitle, design: .serif))
+                    Text("Read each sentence aloud in your normal voice, somewhere quiet. The first time may fetch Apple's speech files, so use Wi-Fi.")
+                        .foregroundStyle(.white.opacity(0.75))
+                    if assistant.isEnrolling {
+                        switch assistant.state {
+                        case .preparing(let what): ProgressView(what + "…").padding(.top, 60)
+                        case .problem(let what): Text(what).foregroundStyle(Color.amber).padding(.top, 60)
+                        default:
+                            Text(lines[min(assistant.enrolCount, lines.count - 1)]).font(.system(.title, design: .serif)).padding(.top, 60)
+                            ProgressView(value: Double(assistant.enrolCount), total: Double(Assistant.enrolTarget)).accessibilityLabel("Sentences read")
+                            Text(assistant.enrolProblem ?? "\(assistant.enrolCount) of \(Assistant.enrolTarget)").foregroundStyle(.white.opacity(0.75))
+                        }
+                    } else {
+                        VoiceLine().frame(height: 140).padding(.top, 60)
+                    }
                 }
+                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer()
-            Button { Task { if assistant.isEnrolling { await assistant.stop() } else { await assistant.beginEnrolment() } } } label: {
-                Text(assistant.isEnrolling ? "Cancel" : "Begin").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 16)
-                    .background(assistant.isEnrolling ? Color.panel : Color.amber, in: .rect(cornerRadius: 16))
-                    .foregroundStyle(assistant.isEnrolling ? Color.white : Color.ink)
+            .scrollBounceBehavior(.basedOnSize)
+            BigButton(title: assistant.isEnrolling ? "Cancel" : "Begin", filled: !assistant.isEnrolling) {
+                if assistant.isEnrolling { await assistant.stop() } else { await assistant.beginEnrolment() }
             }
         }
         .foregroundStyle(.white).padding(24)
@@ -205,7 +240,7 @@ struct MemoryView: View {
                     ForEach(people) { p in LabeledContent(p.name, value: p.relation ?? "") }
                 }
             }
-            Section(search.isEmpty ? "Recent" : "Matches") {
+            Section(search.isEmpty ? "Things you've said" : "Matches") {
                 if notes.isEmpty { Text(search.isEmpty ? "Nothing yet. Say “\(Core.Character.name), remember that…”" : "No matches").foregroundStyle(.secondary) }
                 ForEach(notes) { n in
                     VStack(alignment: .leading, spacing: 4) {
@@ -216,12 +251,12 @@ struct MemoryView: View {
                 }
                 .onDelete { rows in assistant.forget(Set(rows.map { notes[$0].id })) }
             }
+            if search.isEmpty { Section { Button("Erase every memory", role: .destructive) { confirming = true } } }
         }
         .searchable(text: $search)
         .navigationTitle("Memory")
         .toolbar {
             ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            ToolbarItem(placement: .destructiveAction) { Button("Erase all", role: .destructive) { confirming = true } }
         }
         .confirmationDialog("Erase every memory? This can't be undone.", isPresented: $confirming, titleVisibility: .visible) {
             Button("Erase everything", role: .destructive) { assistant.forgetEverything() }

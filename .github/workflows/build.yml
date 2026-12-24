@@ -32,6 +32,25 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build > build.log 2>&1 || {
               grep -E '^/.*\.swift:[0-9]+:[0-9]+: error: |error: |Undefined symbol|ld: ' build.log | sed 's|.*/App/Sources/||' | cut -c1-600 | sort -u | head -9 | while read -r l; do echo "::error::$l"; done
               tail -60 build.log; exit 1; }
+      - name: Package for sideloading
+        run: |
+          app=build/Build/Products/Release-iphoneos/Alden.app
+          for f in voice.onnx voices.bin tokens.txt speaker.onnx espeak-ng-data/en_dict; do test -s "$app/Models/$f"; done
+          mkdir Payload && cp -R "$app" Payload/ && zip -qry Alden.ipa Payload
+          p() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Info.plist" | tr '\n' ' '; }
+          echo "::notice::IPA $(du -h Alden.ipa | cut -f1); id $(p CFBundleIdentifier); iOS $(p MinimumOSVersion); background $(p UIBackgroundModes); mic: $(p NSMicrophoneUsageDescription); arch $(lipo -archs "$app/Alden"); sha256 $(shasum -a 256 Alden.ipa | cut -c1-64)"
+      - uses: actions/upload-artifact@v4
+        with: { name: Alden-ipa, path: Alden.ipa, retention-days: 30, compression-level: 0 }
+  simulator:
+    needs: core
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: { path: App/Models, key: "models-${{ hashFiles('App/fetch-models.sh', 'App/Voices/*') }}" }
+      - run: "[ -f App/Models/voices.bin ] || App/fetch-models.sh"
+      - run: brew install xcodegen && xcodegen generate --spec App/project.yml
       - name: Test in the iPhone simulator
         run: |
           set -o pipefail
@@ -48,12 +67,29 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: test-report, path: report, retention-days: 14 }
-      - name: Package for sideloading
+  hearing:
+    needs: core
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: { path: App/Models, key: "models-${{ hashFiles('App/fetch-models.sh', 'App/Voices/*') }}" }
+      - run: "[ -f App/Models/voices.bin ] || App/fetch-models.sh"
+      - run: brew install xcodegen && xcodegen generate --spec App/project.yml
+      - name: Listen with Apple's recogniser
         run: |
-          app=build/Build/Products/Release-iphoneos/Alden.app
-          for f in voice.onnx voices.bin tokens.txt speaker.onnx espeak-ng-data/en_dict; do test -s "$app/Models/$f"; done
-          mkdir Payload && cp -R "$app" Payload/ && zip -qry Alden.ipa Payload
-          p() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Info.plist" | tr '\n' ' '; }
-          echo "::notice::IPA $(du -h Alden.ipa | cut -f1); id $(p CFBundleIdentifier); iOS $(p MinimumOSVersion); background $(p UIBackgroundModes); mic: $(p NSMicrophoneUsageDescription); arch $(lipo -archs "$app/Alden"); sha256 $(shasum -a 256 Alden.ipa | cut -c1-64)"
+          set -o pipefail; mkdir -p report
+          xcodebuild -project App/Alden.xcodeproj -scheme Hearing -configuration Release -destination platform=macOS,arch=arm64 \
+            -derivedDataPath build-mac CODE_SIGN_IDENTITY=- build > report/build.log 2>&1 || {
+              grep -E 'error: ' report/build.log | sed 's|.*/App/||' | cut -c1-500 | sort -u | head -9 | while read -r l; do echo "::error::$l"; done; exit 1; }
+          cp -R App/Models build-mac/Build/Products/Release/
+          sw_vers | tee report/hearing.txt
+          for v in "26 11" "20 2" "31 33"; do
+            perl -e 'alarm 420; exec @ARGV' build-mac/Build/Products/Release/Hearing $v > "report/voices-${v/ /-}.txt" 2> "report/stderr-${v/ /-}.txt" &
+          done
+          wait; cat report/voices-*.txt | tee -a report/hearing.txt
+          grep -q SCORE report/hearing.txt
       - uses: actions/upload-artifact@v4
-        with: { name: Alden-ipa, path: Alden.ipa, retention-days: 30, compression-level: 0 }
+        if: always()
+        with: { name: hearing-report, path: report, retention-days: 14 }

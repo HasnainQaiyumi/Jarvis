@@ -116,6 +116,20 @@ final class Assistant {
 
     func hush() { voice.stop() }
 
+    /// The note button: the same as saying it.
+    func toggleNote() async {
+        if noteSession == nil { await speak(beginNote()) } else { await finishNote() }
+    }
+    private func beginNote() -> String {
+        noteSession = UUID(); noteLength = 0
+        return "Go ahead. I'll keep quiet until you say, end note."
+    }
+    private func finishNote() async {
+        let count = noteLength ?? 0
+        endNote()
+        await speak(count == 0 ? "Nothing to save, so I've left it." : "Saved, word for word.")
+    }
+
     /// Opening the app picks up where it left off, including after iOS closed it or a call took the microphone.
     func cameToFront() async {
         guard gate != nil, !isEnrolling, defaults.bool(forKey: "on"), !ears.isRunning, state != .speaking else { return }
@@ -156,15 +170,13 @@ final class Assistant {
     func handle(_ heard: Heard) async {
         if isEnrolling { return await enrol(heard) }
         guard let gate = gate?.adjusted(by: Float(strictness) * 0.07) else { return }
-        let print = await prints.read(heard.samples)
+        let print = await prints.read(heard.samples), seconds = Double(heard.samples.count) / 16_000
         if let noteSession {
             // Whoever is clearly someone else is dropped; a mumbled or very short sentence is kept.
-            if let print, !gate.mayBeOwner(print) { ignoredVoices += 1; return }
+            if let print, !gate.mayBeOwner(print, seconds: seconds) { ignoredVoices += 1; return }
             let command = WakePhrase.command(in: heard.text)
             if Router.isEndOfNote(heard.text) || command.map(Router.endsNoteWhenNamed) == true {
-                let count = noteLength ?? 0
-                endNote()
-                return await speak(count == 0 ? "Nothing to save, so I've left it." : "Saved, word for word.")
+                return await finishNote()
             }
             if command == nil {
                 if remember(.init(kind: .note, text: heard.text, session: noteSession)) { noteLength = (noteLength ?? 0) + 1 } else {
@@ -174,7 +186,7 @@ final class Assistant {
                 return
             }
         }
-        guard let print, gate.isOwner(print) else {
+        guard let print, gate.isOwner(print, seconds: seconds) else {
             // Someone else, or too short to tell. The words and the sound are dropped here.
             ignoredVoices += 1
             if WakePhrase.command(in: heard.text) != nil {
@@ -224,8 +236,7 @@ final class Assistant {
             question = .forget(Set(found.map(\.id)))
             return found.count == 1 ? "You told me: \(first.text). To forget it, say: yes, go ahead." : "I have \(found.count) memories about that, including: \(first.text). To forget them all, say: yes, go ahead."
         case .startNote:
-            noteSession = UUID(); noteLength = 0
-            return "Go ahead. I'll keep quiet until you say, end note."
+            return beginNote()
         case .endNote: return "I'm not taking a note at the moment."
         case .readNote:
             guard let last = memory?.dictated().first else { return "You haven't dictated a note yet." }
@@ -282,7 +293,7 @@ final class Assistant {
     func notes(matching text: String) -> [Note] {
         _ = memoryVersion
         guard let memory else { return [] }
-        return text.isEmpty ? Array(memory.notes.suffix(300).reversed()) : memory.search(text, limit: 100)
+        return text.isEmpty ? Array(memory.notes.suffix(300).filter { $0.kind != .note }.reversed()) : memory.search(text, limit: 100)
     }
     func dictated() -> [Recollection] { _ = memoryVersion; return memory?.dictated() ?? [] }
     func people() -> [Person] { _ = memoryVersion; return memory?.people() ?? [] }

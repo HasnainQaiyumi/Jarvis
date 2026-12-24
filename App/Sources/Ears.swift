@@ -132,12 +132,14 @@ final class Ears {
         let (inputs, feed) = AsyncStream.makeStream(of: AnalyzerInput.self)
         var mic = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
         if microphone {
+            #if os(iOS)
             let session = AVAudioSession.sharedInstance()
             // Always the iPhone's own microphone: using a headset's would turn all its music to phone-call quality.
             try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP, .mixWithOthers])
             // Otherwise iOS silences every vibration and keyboard tap while the microphone is on.
             try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
             try session.setActive(true)
+            #endif
             mic = engine.inputNode.outputFormat(forBus: 0)
         }
         guard mic.sampleRate > 0, let tap = MicTap(input: mic, recogniser: format, output: feed) else { throw Problem.audio }

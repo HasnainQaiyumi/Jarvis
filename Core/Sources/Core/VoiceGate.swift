@@ -35,9 +35,18 @@ public struct VoiceGate: Codable, Sendable, Equatable {
 
     /// Looser check for note mode, which the owner has started: only drops voices that are clearly not theirs,
     /// so a mumbled detail is not lost.
-    public func mayBeOwner(_ embedding: [Float]) -> Bool { score(embedding) >= threshold - 0.1 }
+    public func mayBeOwner(_ embedding: [Float], seconds: Double = 10) -> Bool {
+        score(embedding) >= min(threshold - 0.1, bar(seconds))
+    }
 
-    public func isOwner(_ embedding: [Float]) -> Bool { score(embedding) >= threshold }
+    public func isOwner(_ embedding: [Float], seconds: Double = 10) -> Bool { score(embedding) >= bar(seconds) }
+
+    /// A second of speech says less about a voice than three, so even the owner scores lower on "Yes, go ahead".
+    /// Measured on eight voices: at these marks the owner always passed and about 1 stranger in 40 did.
+    private func bar(_ seconds: Double) -> Float {
+        let strict = threshold - 0.6  // how far the owner's setting is from a typical mark
+        return seconds < 1.7 ? min(threshold, 0.42 + max(0, strict)) : seconds < 2.3 ? min(threshold, 0.5 + max(0, strict)) : threshold
+    }
 
     static func unit(_ v: [Float]) -> [Float]? {
         let n = v.reduce(0) { $0 + $1 * $1 }.squareRoot()
