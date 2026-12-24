@@ -81,7 +81,7 @@ struct Reach {
 }
 
 /// Shows notifications while the app is open, and carries out a tapped one.
-final class Taps: NSObject, UNUserNotificationCenterDelegate {
+final class Taps: NSObject, UNUserNotificationCenterDelegate, Sendable {
     static let shared = Taps()
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions { [.banner, .sound, .list] }
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive r: UNNotificationResponse) async {

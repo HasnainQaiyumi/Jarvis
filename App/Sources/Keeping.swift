@@ -4,7 +4,7 @@ import UserNotifications
 
 /// A copy of the memories in a folder the owner chose, refreshed daily. It survives deleting the app.
 enum Backup {
-    private static let defaults = UserDefaults.standard
+    private static var defaults: UserDefaults { .standard }
     static let fileName = "Alden memories.jsonl"
     static var last: Date? { defaults.object(forKey: "backupDate") as? Date }
     static var folderName: String? { folder()?.lastPathComponent }
