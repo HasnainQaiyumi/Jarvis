@@ -32,7 +32,7 @@ import XCTest
         app.buttons["Memory"].tap()
         XCTAssertTrue(app.navigationBars["Memory"].waitForExistence(timeout: 10))
         photo("memory"); try check(app, "memory")
-        app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'plumber'")).firstMatch.tap()
+        app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH 'Right, so I finally'")).firstMatch.tap()
         XCTAssertTrue(app.buttons["BackButton"].firstMatch.waitForExistence(timeout: 5)); sleep(1)
         XCTAssertFalse(app.navigationBars["Memory"].exists); photo("note-open")
         app.buttons["BackButton"].firstMatch.tap()

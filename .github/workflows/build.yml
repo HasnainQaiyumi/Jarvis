@@ -40,7 +40,7 @@ jobs:
           p() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Info.plist" | tr '\n' ' '; }
           echo "::notice::IPA $(du -h Alden.ipa | cut -f1); id $(p CFBundleIdentifier); iOS $(p MinimumOSVersion); background $(p UIBackgroundModes); mic: $(p NSMicrophoneUsageDescription); arch $(lipo -archs "$app/Alden"); sha256 $(shasum -a 256 Alden.ipa | cut -c1-64)"
       - uses: actions/upload-artifact@v4
-        with: { name: Alden-ipa, path: Alden.ipa, retention-days: 30, compression-level: 0 }
+        with: { name: Alden-ipa, path: Alden.ipa, retention-days: 7, compression-level: 0 }
   simulator:
     needs: core
     runs-on: xcode-27
@@ -66,7 +66,7 @@ jobs:
           xcrun xcresulttool export attachments --path results.xcresult --output-path report/screens || true
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: test-report, path: report, retention-days: 14 }
+        with: { name: test-report, path: report, retention-days: 3 }
   hearing:
     needs: core
     runs-on: xcode-27
@@ -92,4 +92,4 @@ jobs:
           grep -q SCORE report/hearing.txt
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: hearing-report, path: report, retention-days: 14 }
+        with: { name: hearing-report, path: report, retention-days: 3 }
