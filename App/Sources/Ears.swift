@@ -107,11 +107,12 @@ final class MicTap: @unchecked Sendable {
 @MainActor
 final class Ears {
     enum Problem: LocalizedError {
-        case noMicrophone, noLanguage, audio, noVoiceprint
+        case noMicrophone, noLanguage, noSpeechFiles, audio, noVoiceprint
         var errorDescription: String? {
             switch self {
             case .noMicrophone: "Alden needs the microphone. Turn it on in Settings, Apps, Alden."
             case .noLanguage: "English speech recognition isn't available on this iPhone."
+            case .noSpeechFiles: "Apple's speech files couldn't be fetched. Connect to Wi-Fi once and try again."
             case .noVoiceprint: "The voice check couldn't load. Reinstall Alden."
             case .audio: "The microphone couldn't start. Another app may be using it."
             }
@@ -138,9 +139,6 @@ final class Ears {
         if microphone { guard await AVAudioApplication.requestRecordPermission() else { throw Problem.noMicrophone } }
         let recogniser = try await Self.recogniser()
         let transcriber = recogniser.module
-        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-            try await request.downloadAndInstall()
-        }
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { throw Problem.noLanguage }
 
         let (inputs, feed) = AsyncStream.makeStream(of: AnalyzerInput.self)
@@ -213,14 +211,29 @@ final class Ears {
         case new(SpeechTranscriber), old(DictationTranscriber)
         var module: any SpeechModule { switch self { case .new(let t): t; case .old(let t): t } }
     }
+    /// The best one whose speech files are on the phone or can be fetched. British English first.
     private static func recogniser() async throws -> Recogniser {
-        for name in ["en-GB", "en-US"] where SpeechTranscriber.isAvailable {
-            if let l = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: name)) { return .new(.init(locale: l, preset: .progressiveTranscription)) }
+        var problem: Error = Problem.noLanguage
+        for newest in [true, false] where !newest || SpeechTranscriber.isAvailable {
+            for name in ["en-GB", "en-US"] {
+                let wanted = Locale(identifier: name), choice: Recogniser
+                if newest {
+                    guard let l = await SpeechTranscriber.supportedLocale(equivalentTo: wanted) else { continue }
+                    choice = .new(SpeechTranscriber(locale: l, preset: .progressiveTranscription))
+                } else {
+                    guard let l = await DictationTranscriber.supportedLocale(equivalentTo: wanted) else { continue }
+                    choice = .old(DictationTranscriber(locale: l, preset: .progressiveLongDictation))
+                }
+                do {
+                    if let request = try await AssetInventory.assetInstallationRequest(supporting: [choice.module]) { try await request.downloadAndInstall() }
+                    return choice
+                } catch {
+                    Store.log("speech files for \(name): \(error.localizedDescription)")
+                    problem = Problem.noSpeechFiles
+                }
+            }
         }
-        for name in ["en-GB", "en-US"] {
-            if let l = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: name)) { return .old(.init(locale: l, preset: .progressiveLongDictation)) }
-        }
-        throw Problem.noLanguage
+        throw problem
     }
 
     /// Queues the note button behind everything already said, so the last sentence isn't lost.
