@@ -145,10 +145,10 @@ struct SourceCard: View {
 struct VoiceLine: View {
     @Environment(Assistant.self) private var assistant
     @Environment(\.accessibilityReduceMotion) private var calm
-    @State private var height = 0.0
+    private var resting: Bool { switch assistant.state { case .off, .problem: true; default: false } }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: calm || assistant.state == .off)) { time in
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: calm || resting)) { time in
             Canvas { ctx, size in
                 let t = calm ? 0 : time.date.timeIntervalSinceReferenceDate
                 let energy: Double = switch assistant.state {
@@ -320,7 +320,7 @@ struct SettingsView: View {
             Section {
                 if let problem = Brain.problem { Text(problem).foregroundStyle(Color.amber) } else { Text("Offline thinking is ready") }
                 if FileManager.default.fileExists(atPath: Store.logFile.path) { ShareLink("Share health log", item: Store.logFile) }
-            } header: { Text("Health") } footer: { Text("The log holds times, battery and errors. It never contains speech.") }
+            } header: { Text("Health") } footer: { Text("The log holds times, battery, errors and voice check scores. It never contains your words.") }
         }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
             do {

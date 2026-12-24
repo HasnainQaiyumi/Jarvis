@@ -181,7 +181,9 @@ final class Ears {
             guard isFinal else { return }
             let text = String(text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
-            let start = range.start.seconds, end = range.end.seconds
+            // Without a usable time, take the last few seconds rather than fail.
+            let timed = range.start.seconds.isFinite && range.end.seconds.isFinite && range.end > range.start
+            let end = timed ? range.end.seconds : tap.heard, start = timed ? range.start.seconds : max(0, end - 4)
             out.yield(Heard(text: text, samples: tap.samples(from: start - 0.25, to: end + 0.25), began: tap.time(at: start)))
         }
         tasks.append(Task { [weak self] in

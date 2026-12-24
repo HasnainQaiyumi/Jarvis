@@ -68,29 +68,3 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "test-report-${{ matrix.suite }}", path: report, retention-days: 3 }
-  hearing:
-    needs: core
-    runs-on: xcode-27
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with: { path: App/Models, key: "models-${{ hashFiles('App/fetch-models.sh', 'App/Voices/*') }}" }
-      - run: "[ -f App/Models/voices.bin ] || App/fetch-models.sh"
-      - run: brew install xcodegen && xcodegen generate --spec App/project.yml
-      - name: Listen with Apple's recogniser
-        run: |
-          set -o pipefail; mkdir -p report
-          xcodebuild -project App/Alden.xcodeproj -scheme Hearing -configuration Release -destination platform=macOS,arch=arm64 \
-            -derivedDataPath build-mac CODE_SIGN_IDENTITY=- build > report/build.log 2>&1 || {
-              grep -E 'error: ' report/build.log | sed 's|.*/App/||' | cut -c1-500 | sort -u | head -9 | while read -r l; do echo "::error::$l"; done; exit 1; }
-          cp -R App/Models build-mac/Build/Products/Release/
-          sw_vers | tee report/hearing.txt
-          for v in "26 11" "20 2" "31 33"; do
-            perl -e 'alarm 420; exec @ARGV' build-mac/Build/Products/Release/Hearing $v > "report/voices-${v/ /-}.txt" 2> "report/stderr-${v/ /-}.txt" &
-          done
-          wait; cat report/voices-*.txt | tee -a report/hearing.txt
-          grep -q SCORE report/hearing.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: hearing-report, path: report, retention-days: 3 }

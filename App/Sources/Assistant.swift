@@ -194,6 +194,8 @@ final class Assistant {
         let print = await prints.read(heard.samples), seconds = Double(heard.samples.count) / 16_000
         guard wanted, let gate = gate?.adjusted(by: Float(strictness) * 0.07) else { return }
         let isOwner = print.map { gate.isOwner($0, seconds: seconds) } ?? false
+        // Numbers only, for tuning the voice check. The words are never logged.
+        Store.log(String(format: "voice %.1fs score %.2f mark %.2f %@", seconds, print.map(gate.score) ?? -1, gate.threshold, isOwner ? "owner" : "other"))
         let takingNote = noteSession != nil
         let steps = Listener.plan(heard.text, inConversation: followUp.contains(heard.began), takingNote: takingNote)
         // In a note, whoever is clearly someone else is dropped, but a mumbled or very short sentence is kept.

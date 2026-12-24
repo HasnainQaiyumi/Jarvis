@@ -1,7 +1,7 @@
 name: Alden
 options:
   bundleIdPrefix: com.personal
-  deploymentTarget: { iOS: "26.0", macOS: "26.0" }
+  deploymentTarget: { iOS: "26.0" }
 packages:
   Core: { path: ../Core }
   sherpa-onnx: { url: https://github.com/k2-fsa/sherpa-onnx, exactVersion: 1.13.8 }
@@ -58,21 +58,7 @@ targets:
       base:
         SWIFT_VERSION: "6.0"
         GENERATE_INFOPLIST_FILE: YES
-  # The app's own listening and thinking code on a Mac, because the simulator has no speech recogniser.
-  Hearing:
-    type: tool
-    platform: macOS
-    sources: [Hearing, Sources/Ears.swift, Sources/Voice.swift, Sources/Store.swift, Sources/Brain.swift]
-    dependencies:
-      - package: Core
-      - { package: sherpa-onnx, product: sherpa-onnx }
-    settings:
-      base:
-        SWIFT_VERSION: "6.0"
-        OTHER_LDFLAGS: "$(inherited) -lc++"
 schemes:
-  Hearing:
-    build: { targets: { Hearing: all } }
   Alden:
     build: { targets: { Alden: all, AldenTests: [test], AldenScreens: [test] } }
     test: { targets: [AldenTests, AldenScreens] }

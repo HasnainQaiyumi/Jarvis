@@ -33,8 +33,8 @@ import XCTest
     }
     /// As if the recogniser had written it down perfectly.
     func say(_ text: String, _ who: Int = owner) async {
-        let began = Date.now, s = await sound(text, who), ready = Date.now
-        defer { print(String(format: "SAY %.1fs to make, %.1fs to handle, ears %@: %@", ready.timeIntervalSince(began), Date.now.timeIntervalSince(ready), app.ears.isRunning ? "on" : "off", text)) }
+        let used = cpu(), began = Date.now, s = await sound(text, who), ready = Date.now, made = cpu()
+        defer { print(String(format: "SAY %.1fs (cpu %.1f) to make, %.1fs (cpu %.1f) to handle, ears %@: %@", ready.timeIntervalSince(began), made - used, Date.now.timeIntervalSince(ready), cpu() - made, app.ears.isRunning ? "on" : "off", text)) }
         await app.handle(Heard(text: text, samples: (0..<(s.count * 2 / 3)).map { s[$0 * 3 / 2] }, began: began))
     }
     func freshOwner() async {
@@ -147,13 +147,37 @@ import XCTest
             let (_, feed) = AsyncStream.makeStream(of: AnalyzerInput.self)
             let tap = try XCTUnwrap(MicTap(input: format, recogniser: AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!, output: feed))
             func room(_ s: [Float]) { for b in buffers(s.map { $0 * volume + Float.random(in: -noise...noise) }, format) { tap.receive(b) } }
+            let before = cpu()
             room([Float](repeating: 0, count: 24_000 * 60))
             let idle = tap.heard
+            print(String(format: "CPU \(name): %.2fs of processor for 60s of silence", cpu() - before))
             room(speech); room([Float](repeating: 0, count: 24_000 * 5))
             let got = tap.heard - idle, length = Double(speech.count) / 24_000
             print("GATE \(name): \(idle)s of 60s silence passed on; \(got)s for \(length)s of speech")
             XCTAssertLessThan(idle, 6, name); XCTAssertGreaterThan(got, length * 0.95, name); XCTAssertLessThan(got, length + 3, name)
         }
+    }
+
+    /// Processor seconds this app has used so far.
+    func cpu() -> Double {
+        var u = rusage(); getrusage(RUSAGE_SELF, &u)
+        return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6
+    }
+
+    /// Nothing may keep working in the background of the app when there is nothing to do.
+    func testDoingNothingCostsNothing() async throws {
+        await app.stop()
+        try await Task.sleep(for: .seconds(3))
+        var before = cpu(); try await Task.sleep(for: .seconds(10))
+        let off = (cpu() - before) * 10
+        // Speech recognition that can't start, retried in the background.
+        await freshOwner()
+        try await Task.sleep(for: .seconds(3))
+        before = cpu(); try await Task.sleep(for: .seconds(10))
+        let failing = (cpu() - before) * 10
+        await app.stop()
+        print(String(format: "CPU stopped %.1f%%, unable to listen %.1f%%", off, failing))
+        XCTAssertLessThan(off, 15); XCTAssertLessThan(failing, 15)
     }
 
     func play(_ s: [Float]) async {
