@@ -273,7 +273,7 @@ struct MemoryView: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
         }
-        .confirmationDialog("Erase every memory? This can't be undone.", isPresented: $confirming, titleVisibility: .visible) {
+        .confirmationDialog(Backup.folderName == nil ? "Erase every memory? This can't be undone." : "Erase every memory, and the daily backup? This can't be undone.", isPresented: $confirming, titleVisibility: .visible) {
             Button("Erase everything", role: .destructive) { assistant.forgetEverything() }
         }
         .onAppear { assistant.openMemory() }
@@ -352,11 +352,13 @@ struct SettingsView: View {
         }
         .fileImporter(isPresented: $choosing, allowedContentTypes: picking == .folder ? [.folder] : [.data]) { result in
             if picking == .folder {
-                do {
-                    let url = try result.get(), n = try assistant.backUp(to: url)
-                    folder = url.lastPathComponent
-                    restored = n == 0 ? "Daily backups are on." : "Daily backups are on. I also brought back \(n) memories saved there."
-                } catch { restored = "I couldn't use that folder. Try another, such as one in iCloud Drive." }
+                Task {
+                    do {
+                        let url = try result.get(), n = try await assistant.backUp(to: url)
+                        folder = url.lastPathComponent
+                        restored = n == 0 ? "Daily backups are on." : "Daily backups are on. I also brought back \(n) memories saved there."
+                    } catch { restored = "I couldn't use that folder. Try another, such as one in iCloud Drive." }
+                }
                 return
             }
             do {

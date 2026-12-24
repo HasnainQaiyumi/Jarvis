@@ -65,6 +65,8 @@ final class Assistant {
     @ObservationIgnored private var starting = false
     /// What is being said, and when the last few things were, so words heard meanwhile can be told apart from it.
     @ObservationIgnored private var saying: String?
+    /// When the current words began, if the microphone is open over them.
+    @ObservationIgnored private var openSince: Date?
     @ObservationIgnored private var said: [(text: String, span: ClosedRange<Date>)] = []
     @ObservationIgnored private var checkingInterruption = false
     /// Something private asked for by a voice that was probably the owner's, waiting for a few more words.
@@ -116,6 +118,7 @@ final class Assistant {
                 self?.streamEnded()
             }
             startHeartbeat()
+            announcedUpTo = max(announcedUpTo, .now - 60)
             waitForNext()
             Backup.runIfDue()
             // Not waited for: a restart must not be held up by a question on the screen.
@@ -136,7 +139,7 @@ final class Assistant {
         wanted = false
         defaults.set(false, forKey: "on")
         Watchdog.stop()
-        enrolSamples = nil; question = nil; hint = nil; held = nil
+        enrolSamples = nil; question = nil; hint = nil; held = nil; afterSpeaking = nil
         endNote()
         loop?.cancel(); heartbeat?.cancel(); dueTask?.cancel()
         voice.stop()
@@ -146,7 +149,7 @@ final class Assistant {
         Store.log("stopped by owner")
     }
 
-    func hush() { voice.stop() }
+    func hush() { cutOff = true; voice.stop() }
 
     /// The note button: the same as saying it, and dealt with in the same order as speech.
     func pressNote() async {
@@ -215,7 +218,7 @@ final class Assistant {
         // Numbers only, for tuning the voice check. The words are never logged.
         Store.log(String(format: "voice %.1fs score %.2f mark %.2f %@", seconds, print.map(gate.score) ?? -1, gate.threshold, "\(sure)"))
         // Heard while it was talking: its own voice coming back, or someone speaking over it.
-        let over = said.last { $0.span.contains(heard.began) }?.text
+        let over = saying != nil && openSince.map { heard.began >= $0 } ?? false ? saying : said.last { $0.span.contains(heard.began) }?.text
         if let over, sure == .other || Interruption.isEcho(heard.text, of: over) { return }
         if let held {
             self.held = nil
@@ -224,6 +227,7 @@ final class Assistant {
                 hint = nil
                 return await respond(to: held.request, named: held.named)
             }
+            if sure == .probably, Router.saysItsMe(heard.text) { return await speak("I still can't tell. Ask me again, a little closer to the phone.") }
         }
         if sure == .owner, over == nil, let print { learnVoice(print, seconds) }
         let isOwner = sure != .other
@@ -258,6 +262,7 @@ final class Assistant {
     }
 
     private func needsCertainty(_ request: String) -> Bool {
+        if Router.route(request) == .dismiss { return false }
         if let question, Date.now < questionUntil {
             // "When should I remind you?" "At five." gives nothing away.
             if case .when(let kind, let text) = question, ReminderRequest.complete(kind, text: text, with: request) != nil { return false }
@@ -274,7 +279,7 @@ final class Assistant {
             defer { checkingInterruption = false }
             guard let gate, let print = await prints.read(samples), gate.couldBeOwner(print), self.saying == saying else { return }
             Store.log("interrupted")
-            voice.stop()
+            hush()
         }
     }
 
@@ -301,16 +306,20 @@ final class Assistant {
         lastHeard = request
         lastSource = nil
         state = .thinking
+        afterSpeaking = nil
+        cutOff = false
         let reply = await answer(request, named: named)
         guard wanted else { return }
         let action = afterSpeaking
         afterSpeaking = nil
         if let reply { await speak(reply) } else { state = .listening }
-        if let action, wanted { await action() }
+        // "Alden, stop" during "Calling Sara" means don't call.
+        if let action, wanted, !cutOff { await action() }
     }
 
     /// Set by an answer that needs doing once it's been said, such as opening a call.
     @ObservationIgnored private var afterSpeaking: (() async -> Void)?
+    @ObservationIgnored private var cutOff = false
 
     private func endNote() { noteSession = nil; noteLength = nil }
 
@@ -405,23 +414,23 @@ final class Assistant {
     /// Says the next reminder aloud when it's due, if it's listening then. iOS shows it either way.
     private func waitForNext() {
         dueTask?.cancel()
-        let from = Date.now
-        guard let next = reminders.list.coming(now: from).first, let due = next.next(after: from) else { return }
+        let from = max(announcedUpTo, .now - 120)
+        guard let first = reminders.list.coming(now: from).first, let due = first.next(after: from) else { return }
         dueTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(due.timeIntervalSinceNow), clock: .continuous)
-            guard !Task.isCancelled else { return }
-            await self?.announce(next.announcement)
-            guard !Task.isCancelled else { return }
-            self?.waitForNext()
+            try? await Task.sleep(for: .seconds(max(0, due.timeIntervalSinceNow)), clock: .continuous)
+            // Not over a conversation, and never into an open note.
+            while !Task.isCancelled, let self, self.wanted, !self.canAnnounce, Date.now < due + 60 { try? await Task.sleep(for: .milliseconds(300)) }
+            guard !Task.isCancelled, let self, self.wanted else { return }
+            // Everything due at that moment, not only the first.
+            let all = self.reminders.list.coming(now: from).filter { $0.next(after: from).map { $0 <= due + 1 } ?? false }
+            self.announcedUpTo = due + 1
+            // On its own, so setting another reminder meanwhile can't cut it short.
+            if self.canAnnounce, !all.isEmpty { Task { await self.speak(all.map(\.announcement).joined(separator: " ")) } }
+            self.waitForNext()
         }
     }
-    private func announce(_ text: String) async {
-        // Not over a conversation, and never into an open note.
-        let limit = Date.now.addingTimeInterval(60)
-        while wanted, state != .listening || noteSession != nil || followUp.contains(.now), Date.now < limit { try? await Task.sleep(for: .milliseconds(300)) }
-        guard wanted, state == .listening, noteSession == nil else { return }
-        await speak(text)
-    }
+    private var canAnnounce: Bool { state == .listening && noteSession == nil && !followUp.contains(.now) }
+    @ObservationIgnored private var announcedUpTo = Date.now
     func cancelReminder(_ id: UUID) { try? reminders.cancel([id]); memoryVersion += 1; waitForNext() }
     func comingReminders() -> [Reminder] { _ = memoryVersion; return reminders.list.coming() }
 
@@ -447,6 +456,7 @@ final class Assistant {
         state = .speaking
         saying = text
         let began = Date.now, open = !isEnrolling && gate != nil && ears.hearsOverItself, tap = ears.tap
+        openSince = open ? began : nil
         if !open { tap?.setMuted(true) }
         await voice.say(text, as: voiceChoice)
         try? await Task.sleep(for: .milliseconds(250))
@@ -484,10 +494,11 @@ final class Assistant {
     func forget(_ ids: Set<UUID>) { try? memory?.remove(ids: ids); memoryVersion += 1 }
     func forgetEverything() { try? memory?.removeAll(); memoryVersion += 1; Backup.runIfDue(now: true) }
     /// Starts daily backups in a folder, first bringing back anything already saved there.
-    func backUp(to folder: URL) throws -> Int {
+    func backUp(to folder: URL) async throws -> Int {
         openMemory()
         var added = 0
-        if let old = try Backup.choose(folder), !old.isEmpty {
+        // It may have to come down from iCloud first.
+        if let old = try await Task.detached(operation: { try Backup.choose(folder) }).value, !old.isEmpty {
             guard let memory else { Backup.forget(); throw CocoaError(.fileReadUnknown) }
             do { added = try memory.restore(old) } catch { Backup.forget(); throw error }
             memoryVersion += 1

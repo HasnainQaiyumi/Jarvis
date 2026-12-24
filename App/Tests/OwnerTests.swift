@@ -117,21 +117,23 @@ import XCTest
         XCTAssertEqual(app.comingReminders().count, 4)
         await say("Alden, cancel the reminder about the plumber."); XCTAssertEqual(app.lastReply, "Cancelled: call the plumber."); XCTAssertEqual(app.comingReminders().count, 3)
 
-        // One that comes due is said aloud, once the talking has stopped.
-        _ = await app.reminders.set(.timer, "", .now.addingTimeInterval(4), nil); app.cancelReminder(UUID())
+        // Two that come due together are both said aloud, once the talking has stopped.
+        let due = Date.now.addingTimeInterval(4)
+        _ = await app.reminders.set(.timer, "", due, nil); _ = await app.reminders.set(.reminder, "feed the cat", due, nil); app.cancelReminder(UUID())
         let limit = Date.now.addingTimeInterval(60)
-        while app.lastReply != "Your timer is up.", Date.now < limit { try await Task.sleep(for: .milliseconds(200)) }
-        XCTAssertTrue(app.lastReply == "Your timer is up." || app.state != .listening, "\(app.state) \(app.lastReply)")
+        while !app.lastReply.contains("Your timer is up."), Date.now < limit { try await Task.sleep(for: .milliseconds(200)) }
+        XCTAssertTrue(app.lastReply.contains("Your timer is up.") && app.lastReply.contains("feed the cat"), "\(app.state) \(app.lastReply)")
 
         // Calls and messages.
         var opened: [String] = []
-        app.reach.contacts = { [.init(name: "Sara Khan", number: "+44 7700 900123"), .init(name: "Bilal Ahmed", number: "07700 900 456"), .init(name: "Bilal Shah", number: "1")] }
+        app.reach.contacts = { [.init(name: "Sara Khan", number: "+44 7700 900123"), .init(name: "Bilal Ahmed", number: "07700 900 456"), .init(name: "Bilal Shah", number: "0161 496 0000 ext. 5"), .init(name: "Bilal S", number: "0161 496 0000")] }
+        app.reach.asksFirst = { false }
         app.reach.open = { url, _ in opened.append(url.absoluteString) }
         await say("Alden, remember that my sister Sara likes black coffee.")
         await say("Alden, call my sister please."); XCTAssertEqual(opened.last, "tel:+447700900123"); print("REPLY call: \(app.lastReply)")
         await say("Alden, text Sara I'm running ten minutes late."); XCTAssertEqual(opened.last, "sms:+447700900123&body=I%27m%20running%20ten%20minutes%20late")
         await say("Alden, call Bilal please."); XCTAssertTrue(app.lastReply.contains("Bilal Ahmed or Bilal Shah"), app.lastReply); XCTAssertEqual(opened.count, 2)
-        await say("Alden, call Bilal Shah please."); XCTAssertEqual(opened.last, "tel:1")
+        await say("Alden, call Bilal Shah please."); XCTAssertEqual(opened.last, "tel:01614960000")
 
         // Cutting in. Its own words coming back don't stop it, a stranger doesn't, the owner does.
         app.ears.pretendsToHearOver = true; defer { app.ears.pretendsToHearOver = false }
@@ -147,6 +149,15 @@ import XCTest
         before = interruptions(); talk = Task { await app.speak(long) }
         try await Task.sleep(for: .milliseconds(150)); await heardOver("Alden, stop talking now.", Self.owner)
         await talk.value; XCTAssertEqual(interruptions(), before + 1)
+
+        // Stopping it while it says who it's calling stops the call too.
+        let calls = opened.count
+        _ = await sound("Alden, call my sister please.", Self.owner)
+        let calling = Task { await say("Alden, call my sister please.") }
+        let soon = Date.now.addingTimeInterval(60)
+        while app.lastReply != "Calling Sara Khan." || app.state != .speaking, Date.now < soon { try await Task.sleep(for: .milliseconds(2)) }
+        app.hush(); await calling.value
+        XCTAssertEqual(opened.count, calls, "called after being told to stop")
         await app.stop()
     }
 

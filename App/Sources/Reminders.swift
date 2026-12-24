@@ -39,6 +39,8 @@ final class Reminders {
         // Alarms and timers sound even on silent. An ordinary notification goes in too, in case that fails.
         let loud = r.kind == .reminder ? false : await Loud.schedule(r)
         let center = UNUserNotificationCenter.current()
+        // With the screen off nobody could answer iOS's question.
+        if await center.notificationSettings().authorizationStatus == .notDetermined, UIApplication.shared.applicationState != .active { return loud }
         guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return loud }
         let content = UNMutableNotificationContent()
         content.title = r.kind == .reminder ? "Reminder" : r.kind == .alarm ? "Alarm" : "Timer"
@@ -56,6 +58,7 @@ private enum Loud {
 
     static func schedule(_ r: Reminder) async -> Bool {
         do {
+            if AlarmManager.shared.authorizationState == .notDetermined, await UIApplication.shared.applicationState != .active { return false }
             guard try await AlarmManager.shared.requestAuthorization() == .authorized else { return false }
             let title = r.text.isEmpty ? (r.kind == .timer ? "Timer" : "Alarm") : r.text
             let stop = AlarmButton(text: "Stop", textColor: .black, systemImageName: "stop.fill")

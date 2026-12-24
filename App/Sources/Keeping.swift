@@ -34,7 +34,7 @@ enum Backup {
             do { found = try Data(contentsOf: at) } catch CocoaError.fileReadNoSuchFile { found = nil } catch { failure = error }
         }
         // There but unreadable, such as not yet downloaded from iCloud: better to stop than replace it.
-        if let failure { forget(); throw failure }
+        if let failure = failure ?? problem { forget(); throw failure }
         return found
     }
     static func forget() { defaults.removeObject(forKey: "backupFolder"); defaults.removeObject(forKey: "backupDate") }

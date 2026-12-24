@@ -40,8 +40,9 @@ public enum ContactRequest: Equatable, Sendable {
         let w = plain(wanted)
         guard !w.isEmpty else { return [] }
         let exact = names.filter { plain($0) == w }
-        if !exact.isEmpty { return Array(exact.prefix(1)) }
-        return names.filter { name in let n = plain(name); return w.allSatisfy(n.contains) }
+        var seen = Set<String>()
+        if !exact.isEmpty { return exact.filter { seen.insert($0).inserted } }
+        return names.filter { seen.insert($0).inserted }.filter { name in let n = plain(name); return w.allSatisfy(n.contains) }
     }
 
     /// Digits said or written as a number to dial.
