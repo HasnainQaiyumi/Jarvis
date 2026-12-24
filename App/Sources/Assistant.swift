@@ -9,7 +9,7 @@ final class Assistant {
     static let shared = Assistant()
 
     enum State: Equatable { case off, preparing(String), listening, thinking, speaking, problem(String) }
-    private enum Question { case forget(Set<UUID>), goOnline(String) }
+    private enum Question { case forget(Set<UUID>), goOnline(String), when(Reminder.Kind, String), cancel(Set<UUID>) }
 
     private(set) var state = State.off
     private var wanted = false
@@ -34,6 +34,9 @@ final class Assistant {
     var strictness: Int { didSet { defaults.set(strictness, forKey: "strictness") } }
     var allowOnline: Bool { didSet { defaults.set(allowOnline, forKey: "online") } }
 
+    /// Keep listening while speaking, so the owner can cut in.
+    var talkOver: Bool { didSet { defaults.set(talkOver, forKey: "talkOver"); if oldValue != talkOver { restartSoon("talking over changed") } } }
+
     static let enrolTarget = 8
 
     @ObservationIgnored private let defaults = UserDefaults.standard
@@ -43,6 +46,8 @@ final class Assistant {
     @ObservationIgnored var useMicrophone = true
     @ObservationIgnored var onlineBrain = OnlineBrain()
     @ObservationIgnored var think: (String, [Recollection], [Note]) async -> String = { await Brain().think($0, memories: $1, recent: $2) }
+    @ObservationIgnored let reminders = Reminders()
+    @ObservationIgnored var reach = Reach()
     @ObservationIgnored private let prints = VoiceprintReader()
     @ObservationIgnored private var memory: Memory?
     @ObservationIgnored private var loop: Task<Void, Never>?
@@ -58,13 +63,23 @@ final class Assistant {
     @ObservationIgnored private var enrolSamples: [[Float]]?
     @ObservationIgnored private var noteSession: UUID?
     @ObservationIgnored private var starting = false
+    /// What is being said, and when the last few things were, so words heard meanwhile can be told apart from it.
+    @ObservationIgnored private var saying: String?
+    @ObservationIgnored private var said: [(text: String, span: ClosedRange<Date>)] = []
+    @ObservationIgnored private var checkingInterruption = false
+    /// Something private asked for by a voice that was probably the owner's, waiting for a few more words.
+    @ObservationIgnored private var held: (request: String, named: Bool, samples: [Float], until: Date)?
+    @ObservationIgnored private var dueTask: Task<Void, Never>?
+    @ObservationIgnored private var recovering = false
 
     private init() {
         voiceChoice = VoiceChoice(rawValue: UserDefaults.standard.string(forKey: "voice") ?? "") ?? .warm
         learns = UserDefaults.standard.object(forKey: "learns") as? Bool ?? true
         strictness = UserDefaults.standard.integer(forKey: "strictness")
         allowOnline = UserDefaults.standard.object(forKey: "online") as? Bool ?? true
+        talkOver = UserDefaults.standard.object(forKey: "talkOver") as? Bool ?? true
         watchForInterruptions()
+        ears.overheard = { [weak self] text, samples in self?.overheard(text, samples) }
     }
 
     var loudness: Float { ears.tap?.loudness ?? 0 }
@@ -88,6 +103,7 @@ final class Assistant {
             // Without the voice model it can still talk, using an iOS voice.
             if await !voice.prepare() { Store.log("voice model did not load") }
             guard wanted else { state = .off; return }
+            ears.talkOver = talkOver
             let names = Core.Character.expectedPhrases + (memory?.people().map(\.name) ?? [])
             let heard = try await ears.start(names: names, microphone: useMicrophone)
             // Stopped while starting: the microphone must not stay on.
@@ -100,8 +116,10 @@ final class Assistant {
                 self?.streamEnded()
             }
             startHeartbeat()
+            waitForNext()
+            Backup.runIfDue()
             // Not waited for: a restart must not be held up by a question on the screen.
-            if useMicrophone { Task { await Watchdog.askPermission(); if self.wanted { Watchdog.alive() } } }
+            if useMicrophone { Task { await Watchdog.askPermission(); if self.wanted { Watchdog.alive(); Expiry.warn() } } }
         } catch {
             Store.log("start failed: \(error.localizedDescription)")
             state = .problem(error.localizedDescription)
@@ -118,9 +136,9 @@ final class Assistant {
         wanted = false
         defaults.set(false, forKey: "on")
         Watchdog.stop()
-        enrolSamples = nil; question = nil; hint = nil
+        enrolSamples = nil; question = nil; hint = nil; held = nil
         endNote()
-        loop?.cancel(); heartbeat?.cancel()
+        loop?.cancel(); heartbeat?.cancel(); dueTask?.cancel()
         voice.stop()
         await ears.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -193,14 +211,27 @@ final class Assistant {
         if isEnrolling { return await enrol(heard) }
         let print = await prints.read(heard.samples), seconds = Double(heard.samples.count) / 16_000
         guard wanted, let gate = gate?.adjusted(by: Float(strictness) * 0.07) else { return }
-        let isOwner = print.map { gate.isOwner($0, seconds: seconds) } ?? false
+        var sure = print.map { gate.certainty($0, seconds: seconds) } ?? .other
         // Numbers only, for tuning the voice check. The words are never logged.
-        Store.log(String(format: "voice %.1fs score %.2f mark %.2f %@", seconds, print.map(gate.score) ?? -1, gate.threshold, isOwner ? "owner" : "other"))
+        Store.log(String(format: "voice %.1fs score %.2f mark %.2f %@", seconds, print.map(gate.score) ?? -1, gate.threshold, "\(sure)"))
+        // Heard while it was talking: its own voice coming back, or someone speaking over it.
+        let over = said.last { $0.span.contains(heard.began) }?.text
+        if let over, sure == .other || Interruption.isEcho(heard.text, of: over) { return }
+        if let held {
+            self.held = nil
+            if Date.now < held.until, sure == .probably, let both = await prints.read(held.samples + heard.samples), gate.isOwnerTogether(both) { sure = .owner }
+            if Date.now < held.until, sure == .owner, Router.saysItsMe(WakePhrase.command(in: heard.text) ?? heard.text) || Router.saysItsMe(heard.text) {
+                hint = nil
+                return await respond(to: held.request, named: held.named)
+            }
+        }
+        if sure == .owner, over == nil, let print { learnVoice(print, seconds) }
+        let isOwner = sure != .other
         let takingNote = noteSession != nil
         let steps = Listener.plan(heard.text, inConversation: followUp.contains(heard.began), takingNote: takingNote)
         // In a note, whoever is clearly someone else is dropped, but a mumbled or very short sentence is kept.
         // Otherwise anyone but the owner, or too short to tell, is dropped here, words and sound.
-        guard isOwner || (takingNote && print.map { gate.mayBeOwner($0, seconds: seconds) } ?? true) else {
+        guard isOwner || (takingNote && over == nil && print.map { gate.mayBeOwner($0, seconds: seconds) } ?? true) else {
             ignoredVoices += 1
             let addressed = steps.contains { if case .request(_, true) = $0 { true } else { false } }
             if addressed { hint = print == nil ? "That was too short for me to be sure it was you." : "I heard my name, but it didn't sound like you." }
@@ -211,13 +242,49 @@ final class Assistant {
             guard wanted else { return }
             switch step {
             case .endNote: await finishNote()
-            case .line(let text): await keep(text)
+            case .line(let text): if takingNote || (over == nil && sure == .owner) { await keep(text) }
             case .request(let request, let named):
                 guard isOwner else { hint = "I heard my name, but it didn't sound like you."; continue }
+                // Talking over it takes the name, so a passing remark isn't taken for an answer.
+                guard over == nil || named else { continue }
+                if sure == .probably, needsCertainty(request) {
+                    held = (request, named, heard.samples, .now + 25)
+                    await speak("I'm not quite sure that's you. Say: \(Core.Character.name), it's only me.")
+                    continue
+                }
                 await respond(to: request, named: named)
             }
         }
     }
+
+    private func needsCertainty(_ request: String) -> Bool {
+        if let question, Date.now < questionUntil {
+            // "When should I remind you?" "At five." gives nothing away.
+            if case .when(let kind, let text) = question, ReminderRequest.complete(kind, text: text, with: request) != nil { return false }
+            return true
+        }
+        return Router.isPrivate(request)
+    }
+
+    /// Words arriving while it speaks. Its name or "stop", in a voice that could be the owner's, and it stops talking.
+    private func overheard(_ text: String, _ samples: [Float]) {
+        guard let saying, !checkingInterruption, Interruption.isMeant(text, whileSaying: saying) else { return }
+        checkingInterruption = true
+        Task {
+            defer { checkingInterruption = false }
+            guard let gate, let print = await prints.read(samples), gate.couldBeOwner(print), self.saying == saying else { return }
+            Store.log("interrupted")
+            voice.stop()
+        }
+    }
+
+    /// Keeps the voiceprint in step with how the owner really sounds, day to day.
+    private func learnVoice(_ print: [Float], _ seconds: Double) {
+        guard var new = gate, new.learn(print, seconds: seconds) else { return }
+        gate = new
+        if lastVoiceSave < .now - 300 { lastVoiceSave = .now; try? Store.save(new) }
+    }
+    @ObservationIgnored private var lastVoiceSave = Date.distantPast
 
     private func keep(_ text: String) async {
         guard let noteSession else {
@@ -236,19 +303,32 @@ final class Assistant {
         state = .thinking
         let reply = await answer(request, named: named)
         guard wanted else { return }
+        let action = afterSpeaking
+        afterSpeaking = nil
         if let reply { await speak(reply) } else { state = .listening }
+        if let action, wanted { await action() }
     }
+
+    /// Set by an answer that needs doing once it's been said, such as opening a call.
+    @ObservationIgnored private var afterSpeaking: (() async -> Void)?
 
     private func endNote() { noteSession = nil; noteLength = nil }
 
     private func answer(_ request: String, named: Bool) async -> String? {
         if let question, Date.now < questionUntil {
             self.question = nil
+            if case .when(let kind, let text) = question {
+                if Router.route(request) == .dismiss { return "As you wish." }
+                if let done = ReminderRequest.complete(kind, text: text, with: request) { return await answer(done) }
+            }
             let agreed = if case .forget = question { yesOrNo(request, forgetting: true) } else { yesOrNo(request) }
             switch (question, agreed) {
             case (.forget(let ids), true?):
                 do { try memory?.remove(ids: ids); memoryVersion += 1; return "Forgotten." } catch { return "I couldn't erase that. Try from the memory screen." }
             case (.goOnline(let q), true?): return await online(q)
+            case (.cancel(let ids), true?):
+                do { try reminders.cancel(ids); waitForNext(); return "Cancelled." } catch { return "I couldn't cancel those." }
+            case (.when, true?): break
             case (_, false?): return "As you wish."
             case (_, nil): break  // they moved on, so treat it as a new request
             }
@@ -267,6 +347,11 @@ final class Assistant {
             guard let first = found.first else { return "I have nothing about that." }
             question = .forget(Set(found.map(\.id)))
             return found.count == 1 ? "You told me: \(first.text). To forget it, say: yes, go ahead." : "I have \(found.count) memories about that: \(found.prefix(3).map(\.text).joined(separator: "; "))\(found.count > 3 ? "; and \(found.count - 3) more" : ""). To forget them all, say: yes, go ahead."
+        case .reminder(let r): return await answer(r)
+        case .contact(let c):
+            let plan = await reach.plan(c, people: memory?.people() ?? [])
+            afterSpeaking = plan.action
+            return plan.reply
         case .startNote:
             return beginNote()
         case .endNote: return "I'm not taking a note at the moment."
@@ -295,6 +380,51 @@ final class Assistant {
         }
     }
 
+    private func answer(_ request: ReminderRequest) async -> String {
+        switch request {
+        case .set(let kind, let text, let date, let repeats):
+            defer { waitForNext() }
+            return await reminders.set(kind, text, date, repeats)
+        case .needsTime(let kind, let text):
+            question = .when(kind, text)
+            return kind == .timer ? "For how long?" : kind == .alarm ? "For what time?" : "When should I remind you?"
+        case .list(let kind): return reminders.list.summary(kind)
+        case .cancel(let kind, let about):
+            let found = reminders.list.matching(kind, about: about), word = kind?.rawValue ?? "reminder"
+            guard let first = found.first else { return "I have no \(word) like that." }
+            guard found.count == 1 else {
+                question = .cancel(Set(found.map(\.id)))
+                return "That's \(found.count) \(word)s. To cancel them all, say: yes, go ahead."
+            }
+            do { try reminders.cancel([first.id]) } catch { return "I couldn't cancel that." }
+            waitForNext()
+            return "Cancelled\(first.text.isEmpty ? "" : ": \(first.text)")."
+        }
+    }
+
+    /// Says the next reminder aloud when it's due, if it's listening then. iOS shows it either way.
+    private func waitForNext() {
+        dueTask?.cancel()
+        let from = Date.now
+        guard let next = reminders.list.coming(now: from).first, let due = next.next(after: from) else { return }
+        dueTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(due.timeIntervalSinceNow), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            await self?.announce(next.announcement)
+            guard !Task.isCancelled else { return }
+            self?.waitForNext()
+        }
+    }
+    private func announce(_ text: String) async {
+        // Not over a conversation, and never into an open note.
+        let limit = Date.now.addingTimeInterval(60)
+        while wanted, state != .listening || noteSession != nil || followUp.contains(.now), Date.now < limit { try? await Task.sleep(for: .milliseconds(300)) }
+        guard wanted, state == .listening, noteSession == nil else { return }
+        await speak(text)
+    }
+    func cancelReminder(_ id: UUID) { try? reminders.cancel([id]); memoryVersion += 1; waitForNext() }
+    func comingReminders() -> [Reminder] { _ = memoryVersion; return reminders.list.coming() }
+
     private func askToGoOnline(_ q: String) -> String {
         question = .goOnline(q)
         return "I'd need to go online for that. Only your question would be sent. If that's all right, say: yes, go ahead."
@@ -311,12 +441,18 @@ final class Assistant {
     }
 
     func speak(_ text: String) async {
+        // One thing at a time: a reminder may come due while something else is being said.
+        while saying != nil { try? await Task.sleep(for: .milliseconds(50)) }
         lastReply = text
         state = .speaking
-        ears.tap?.setMuted(true)
+        saying = text
+        let began = Date.now, open = !isEnrolling && gate != nil && ears.hearsOverItself, tap = ears.tap
+        if !open { tap?.setMuted(true) }
         await voice.say(text, as: voiceChoice)
         try? await Task.sleep(for: .milliseconds(250))
-        ears.tap?.setMuted(false)
+        if !open { tap?.setMuted(false) }
+        if open { said = said.suffix(3) + [(text, began ... .now)] }
+        saying = nil
         followUp = .now ... .now + (question == nil ? 8 : 20)
         guard wanted else { return }
         state = .listening
@@ -346,7 +482,19 @@ final class Assistant {
         return added
     }
     func forget(_ ids: Set<UUID>) { try? memory?.remove(ids: ids); memoryVersion += 1 }
-    func forgetEverything() { try? memory?.removeAll(); memoryVersion += 1 }
+    func forgetEverything() { try? memory?.removeAll(); memoryVersion += 1; Backup.runIfDue(now: true) }
+    /// Starts daily backups in a folder, first bringing back anything already saved there.
+    func backUp(to folder: URL) throws -> Int {
+        openMemory()
+        var added = 0
+        if let old = try Backup.choose(folder), !old.isEmpty {
+            guard let memory else { Backup.forget(); throw CocoaError(.fileReadUnknown) }
+            do { added = try memory.restore(old) } catch { Backup.forget(); throw error }
+            memoryVersion += 1
+        }
+        Backup.runIfDue(now: true)
+        return added
+    }
 
     // MARK: Staying alive
 
@@ -358,6 +506,8 @@ final class Assistant {
                 guard let self else { return }
                 let place = UIApplication.shared.applicationState == .active ? "front" : "background"
                 Store.log("alive \(place) engine=\(self.ears.isRunning) battery=\(Int(UIDevice.current.batteryLevel * 100))%")
+                Backup.runIfDue()
+                if self.ears.isDeaf, self.state != .speaking { await self.restart("no sound arriving") }
                 let stuck = self.ears.seemsStuck && self.lastUnstick < .now - 600 && self.state == .listening
                 if self.ears.isRunning, self.useMicrophone, !stuck { Watchdog.alive() }
                 if stuck { self.lastUnstick = .now; await self.restart("no words for a while") }
@@ -371,6 +521,25 @@ final class Assistant {
 
     /// Restarts from a fresh task: a restart cancels the listening loop, so the loop must not run it itself.
     private func restartSoon(_ why: String) { Task { await restart(why) } }
+
+    /// After a call. iOS often refuses the microphone for the first few seconds, and may close the app soon after,
+    /// so this asks for a little time, tries several times, and says so at once if it can't.
+    private func recover() async {
+        guard wanted, !recovering else { return }
+        recovering = true
+        defer { recovering = false }
+        var time = UIBackgroundTaskIdentifier.invalid
+        time = UIApplication.shared.beginBackgroundTask { UIApplication.shared.endBackgroundTask(time); time = .invalid }
+        defer { if time != .invalid { UIApplication.shared.endBackgroundTask(time) } }
+        for wait in [0.3, 1, 2, 3, 5, 6] {
+            try? await Task.sleep(for: .seconds(wait))
+            guard wanted else { return }
+            quickFailures = 0
+            await restart("call or other sound ended")
+            if ears.isRunning { return }
+        }
+        if wanted, UIApplication.shared.applicationState != .active { Watchdog.now("A call or another app took the microphone, and iOS won't give it back until you open me.") }
+    }
 
     private func restart(_ why: String) async {
         guard wanted, !starting else { return }
@@ -389,7 +558,7 @@ final class Assistant {
         let center = NotificationCenter.default
         Task { [weak self] in
             for await note in center.notifications(named: AVAudioSession.interruptionNotification).map({ $0.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt }) {
-                if note == AVAudioSession.InterruptionType.ended.rawValue { await self?.restart("call or other sound ended") } else { Store.log("interrupted") }
+                if note == AVAudioSession.InterruptionType.ended.rawValue { await self?.recover() } else { Store.log("microphone taken"); self?.voice.stop() }
             }
         }
         Task { [weak self] in
@@ -417,6 +586,10 @@ extension Assistant {
             "The tile shop wants a deposit of £200."].enumerated() { try? memory?.add(Note(kind: .note, text: t, session: s, date: day.addingTimeInterval(Double(i) * 6))) }
         try? memory?.add(Note(kind: .fact, text: "My sister Sara likes her coffee black"))
         try? memory?.add(Note(kind: .talk, text: "What did the plumber quote me?", reply: "£485, and he can come on the ninth of January before eleven."))
+        if reminders.list.coming().isEmpty {
+            try? reminders.list.add(Reminder(kind: .reminder, text: "call the plumber", date: .now.addingTimeInterval(86_400)))
+            try? reminders.list.add(Reminder(kind: .alarm, text: "", date: .now.addingTimeInterval(40_000), repeats: .daily))
+        }
         memoryVersion += 1
         gate = scene.hasPrefix("enrol") ? nil : try? VoiceGate(samples: Array(repeating: [1, 2, 3], count: 4))
         wanted = !["off", "enrol"].contains(scene)

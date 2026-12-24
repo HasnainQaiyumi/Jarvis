@@ -40,6 +40,8 @@ import XCTest
     func freshOwner() async {
         app.voice.silent = true; app.useMicrophone = false
         app.openMemory(); app.forgetEverything(); Keychain.set("")
+        app.reminders.deliver = { _ in true }
+        try? app.reminders.cancel(Set(app.reminders.list.all.map(\.id)))
         app.strictness = 0; app.learns = true; app.allowOnline = true
         await app.beginEnrolment()
         for line in Self.script { await say(line) }
@@ -99,6 +101,53 @@ import XCTest
         app.forgetEverything(); XCTAssertTrue(app.notes(matching: "").isEmpty)
         XCTAssertGreaterThan(try app.restore(from: backup), 4); XCTAssertEqual(app.dictated().count, 1)
         await app.stop(); XCTAssertEqual(app.state, .off)
+    }
+
+    /// Reminders, calls, cutting in, and what a stranger can't do.
+    func testRemindersCallsAndInterrupting() async throws {
+        await freshOwner()
+        await say("Alden, remind me to call the plumber tomorrow at nine."); XCTAssertEqual(app.lastReply, "I'll remind you tomorrow at 9 a.m.: call the plumber.")
+        await say("Alden, set a timer for ten minutes for the pasta."); XCTAssertEqual(app.lastReply, "10 minutes for the pasta, starting now.")
+        await say("Alden, wake me up at half past six."); XCTAssertTrue(app.lastReply.hasPrefix("Alarm set for") && app.lastReply.contains("6:30 a.m."), app.lastReply)
+        await say("Alden, remind me to water the plants."); XCTAssertEqual(app.lastReply, "When should I remind you?")
+        await say("In twenty minutes."); XCTAssertTrue(app.lastReply.contains("water the plants"), app.lastReply)
+        XCTAssertEqual(app.comingReminders().count, 4)
+        await say("Alden, what reminders do I have?"); print("REPLY reminders: \(app.lastReply)"); XCTAssertTrue(app.lastReply.hasPrefix("2 reminders: water the plants"), app.lastReply)
+        for who in Self.strangers { await say("Alden, cancel all of my reminders please.", who); await say("Alden, call my sister Sara for me now.", who) }
+        XCTAssertEqual(app.comingReminders().count, 4)
+        await say("Alden, cancel the reminder about the plumber."); XCTAssertEqual(app.lastReply, "Cancelled: call the plumber."); XCTAssertEqual(app.comingReminders().count, 3)
+
+        // One that comes due is said aloud, once the talking has stopped.
+        _ = await app.reminders.set(.timer, "", .now.addingTimeInterval(4), nil); app.cancelReminder(UUID())
+        let limit = Date.now.addingTimeInterval(60)
+        while app.lastReply != "Your timer is up.", Date.now < limit { try await Task.sleep(for: .milliseconds(200)) }
+        XCTAssertTrue(app.lastReply == "Your timer is up." || app.state != .listening, "\(app.state) \(app.lastReply)")
+
+        // Calls and messages.
+        var opened: [String] = []
+        app.reach.contacts = { [.init(name: "Sara Khan", number: "+44 7700 900123"), .init(name: "Bilal Ahmed", number: "07700 900 456"), .init(name: "Bilal Shah", number: "1")] }
+        app.reach.open = { url, _ in opened.append(url.absoluteString) }
+        await say("Alden, remember that my sister Sara likes black coffee.")
+        await say("Alden, call my sister please."); XCTAssertEqual(opened.last, "tel:+447700900123"); print("REPLY call: \(app.lastReply)")
+        await say("Alden, text Sara I'm running ten minutes late."); XCTAssertEqual(opened.last, "sms:+447700900123&body=I%27m%20running%20ten%20minutes%20late")
+        await say("Alden, call Bilal please."); XCTAssertTrue(app.lastReply.contains("Bilal Ahmed or Bilal Shah"), app.lastReply); XCTAssertEqual(opened.count, 2)
+        await say("Alden, call Bilal Shah please."); XCTAssertEqual(opened.last, "tel:1")
+
+        // Cutting in. Its own words coming back don't stop it, a stranger doesn't, the owner does.
+        app.ears.pretendsToHearOver = true; defer { app.ears.pretendsToHearOver = false }
+        func heardOver(_ text: String, _ who: Int) async { let s = await sound(text, who); app.ears.overheard?(text, (0..<(s.count * 2 / 3)).map { s[$0 * 3 / 2] }) }
+        func interruptions() -> Int { ((try? String(contentsOf: Store.logFile, encoding: .utf8)) ?? "").components(separatedBy: "interrupted\n").count - 1 }
+        _ = await sound("Alden, stop talking now.", Self.owner); _ = await sound("Alden, stop talking now.", Self.strangers[0])
+        let long = "This is a long answer about the harbour, the lighthouse and the weather. It has several sentences in it. Each of them takes a while to prepare. The owner should be able to stop it at any time. Otherwise it would go on and on."
+        var before = interruptions(), talk = Task { await app.speak(long) }
+        try await Task.sleep(for: .milliseconds(150))
+        await heardOver("the lighthouse and the weather", Self.owner); await heardOver("Alden, stop talking now.", Self.strangers[0]); try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(interruptions(), before, "stopped by an echo or a stranger")
+        await talk.value
+        before = interruptions(); talk = Task { await app.speak(long) }
+        try await Task.sleep(for: .milliseconds(150)); await heardOver("Alden, stop talking now.", Self.owner)
+        await talk.value; XCTAssertEqual(interruptions(), before + 1)
+        await app.stop()
     }
 
     /// Only the question leaves the phone. A stand-in for Claude records what was sent.

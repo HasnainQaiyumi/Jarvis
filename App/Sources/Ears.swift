@@ -25,6 +25,7 @@ final class MicTap: @unchecked Sendable {
     private var ring: [Float] = []
     private var dropped = 0
     private var muted = false
+    private var arrived = Date.now
     private var level: Float = 0
     /// Seconds of sound received, and when the last loud part was. Counted in audio, not clock time.
     private var clock = 0.0
@@ -44,6 +45,7 @@ final class MicTap: @unchecked Sendable {
 
     func receive(_ buffer: AVAudioPCMBuffer) {
         lock.lock(); defer { lock.unlock() }
+        arrived = .now
         guard !muted, let small = Self.convert(buffer, with: toPrint, to: printFormat),
             let data = small.floatChannelData?[0],
             let forRecogniser = Self.convert(buffer, with: toRecogniser, to: recogniserFormat)
@@ -73,6 +75,9 @@ final class MicTap: @unchecked Sendable {
     func setMuted(_ on: Bool) { lock.withLock { muted = on; if on { level = 0; waiting = []; lastSound = -100 } } }
     var loudness: Float { lock.withLock { level } }
     var quietFor: TimeInterval { lock.withLock { clock - lastSound } }
+
+    /// When the microphone last sent anything, even silence.
+    var lastArrival: Date { lock.withLock { arrived } }
 
     /// Seconds passed on to the recogniser, for tests.
     var heard: Double { lock.withLock { Double(dropped + ring.count) / 16_000 } }
@@ -131,6 +136,26 @@ final class Ears {
     /// False once the recogniser has stopped, even if the microphone is still on.
     private var alive = false
     private var heardAtLastResult = 0.0
+    /// Told about words as they come, before the sentence is finished.
+    var overheard: ((String, [Float]) -> Void)?
+    /// For tests, where there is no speaker or microphone.
+    var pretendsToHearOver = false
+    /// Ask iOS to take the phone's own sound out of the microphone.
+    var talkOver = true
+
+    /// Whether the microphone can stay open while the assistant speaks. Only through the phone's own speaker.
+    var hearsOverItself: Bool {
+        if pretendsToHearOver { return true }
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        return talkOver && usesMicrophone && isRunning && session.isEchoCancelledInputEnabled && session.currentRoute.outputs.allSatisfy { $0.portType == .builtInSpeaker }
+        #else
+        return false
+        #endif
+    }
+
+    /// The engine says it's running but no sound arrives. Seen on some iPhones after a call.
+    var isDeaf: Bool { usesMicrophone && isRunning && (tap?.lastArrival ?? .now) < .now - 15 }
 
     /// With `microphone` off, sound comes from `hear(_:)` instead, so tests can play a voice in.
     func start(names: [String], microphone: Bool = true) async throws -> AsyncStream<Heard> {
@@ -150,7 +175,13 @@ final class Ears {
             try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP, .mixWithOthers])
             // Otherwise iOS silences every vibration and keyboard tap while the microphone is on.
             try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-            try session.setActive(true)
+            if session.isEchoCancelledInputAvailable { try? session.setPrefersEchoCancelledInput(talkOver) }
+            do { try session.setActive(true) } catch {
+                // Never let the extra stop ordinary listening.
+                guard session.isEchoCancelledInputAvailable, talkOver else { throw error }
+                try? session.setPrefersEchoCancelledInput(false)
+                try session.setActive(true)
+            }
             #endif
             // A fresh engine each time: an old one can hold on to a microphone setup that no longer exists.
             engine = AVAudioEngine()
@@ -178,6 +209,9 @@ final class Ears {
             self.heardAtLastResult = tap.heard
             self.pending = !isFinal
             self.asked = false
+            if let overheard = self.overheard, range.end.seconds.isFinite, range.start.seconds.isFinite {
+                overheard(String(text.characters), tap.samples(from: max(range.start.seconds, range.end.seconds - 3) - 0.25, to: range.end.seconds + 0.25))
+            }
             guard isFinal else { return }
             let text = String(text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }

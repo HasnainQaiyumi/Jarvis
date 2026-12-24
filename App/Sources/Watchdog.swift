@@ -16,6 +16,16 @@ enum Watchdog {
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
     }
 
+    /// Straight away, when listening can't be brought back without the owner.
+    static func now(_ why: String) {
+        let message = UNMutableNotificationContent()
+        message.title = "Tap to wake me"
+        message.body = why
+        message.sound = .default
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: message, trigger: nil))
+    }
+
     static func stop() {
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])

@@ -8,7 +8,7 @@ public enum WakePhrase {
 
     /// How requests begin.
     private static let requests: Set<String> = Set(
-        "what what's whats who who's when where where's how why which take make start read remember forget tell note end endnote endnotes stop can could would is are do does did ask look calculate split please thanks thank explain give find search".split(separator: " ").map(String.init))
+        "what what's whats who who's when where where's how why which take make start read remember forget tell note end endnote endnotes stop can could would is are do does did ask look calculate split please thanks thank explain give find search remind wake cancel".split(separator: " ").map(String.init))
 
     /// The request with the name removed, or nil when the assistant was not addressed.
     /// Returns an empty string when only the name was said.

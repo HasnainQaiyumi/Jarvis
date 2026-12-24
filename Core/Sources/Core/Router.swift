@@ -10,6 +10,8 @@ public enum Route: Equatable, Sendable {
     case endNote
     case readNote
     case people
+    case reminder(ReminderRequest)
+    case contact(ContactRequest)
     case answer(String)
     case online(String)
     case think(String)
@@ -25,6 +27,9 @@ public enum Router {
         if match(t, #"^(please )?(can you )?((take|start|make|begin|open|record|new)( down)?( a| some| my)?( new| quick| long)? (note|notes|voice note|dictation)|note mode|listen to this|take this down)( for me|,? please| now)?$"#) != nil { return .startNote }
         if isEndOfNote(t) { return .endNote }
         if match(t, #"^(please )?(read|play|repeat|tell me|give me|what was|what's|what is)( me)?( back)? (my |the |that )?(last |latest |previous )?(note|dictation)( back)?( to me)?$"#) != nil || match(t, #"^read (that|it|this) back( to me)?$"#) != nil { return .readNote }
+
+        if let r = ReminderRequest.read(text, now: now, calendar: calendar(timeZone)) { return .reminder(r) }
+        if let c = ContactRequest.read(text) { return .contact(c) }
 
         if let m = match(text, #"^(?:please )?(?:remember|note|don't forget|make a note|take a note)(?: down)?(?: that)?[,:]? (.+)$"#, options: .caseInsensitive),
             match(t, #"^remember (when|what|who|where|how)\b"#) == nil
@@ -44,6 +49,18 @@ public enum Router {
         if let sum = MoneyQuestion.answer(text) { return .answer(sum) }
         if needsInternet(t) { return .online(text) }
         return .think(text)
+    }
+
+    /// Whether a request could reveal, erase, send or spend anything, so needs certainty about who is asking.
+    public static func isPrivate(_ request: String) -> Bool {
+        switch route(request) {
+        case .greet, .dismiss, .remember, .startNote, .endNote, .answer, .reminder(.set), .reminder(.needsTime): false
+        default: true
+        }
+    }
+    /// "It's me", said when asked to say a little more.
+    public static func saysItsMe(_ s: String) -> Bool {
+        match(s.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)), #"^(yes,? |alden,? |no,? )*(it's|it is|its|this is) (only |really )?me\b.{0,20}$"#) != nil
     }
 
     /// The owner asked for the internet in so many words, so there is no need to check.
@@ -70,6 +87,8 @@ public enum Router {
         if match(t, #"\b(did|said|told|mentioned|remember)\b"#) != nil { return false }
         return match(t, #"\b(weather|forecast|temperature|news|headlines|latest|right now|today's|current(ly)?|live score|the score|stock|share price|price of|exchange rate|bitcoin|gold price|traffic|flight status|opening hours|who won|release date)\b"#) != nil
     }
+
+    private static func calendar(_ zone: TimeZone) -> Calendar { var c = Calendar(identifier: .gregorian); c.timeZone = zone; return c }
 
     private static func format(_ d: Date, _ pattern: String, _ zone: TimeZone) -> String {
         let f = DateFormatter()

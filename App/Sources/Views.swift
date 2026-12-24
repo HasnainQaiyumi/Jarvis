@@ -76,7 +76,7 @@ struct HomeView: View {
     private var problem: Bool { if case .problem = assistant.state { true } else { false } }
     private var suggestions: some View {
         VStack(spacing: 8) {
-            ForEach(["“Alden, remember my car is on level three”", "“Alden, what did I say yesterday?”", "“Alden, 250,000 loan at 5% over 30 years”"], id: \.self) { Text($0) }
+            ForEach(["“Alden, remember my car is on level three”", "“Alden, remind me to call Sara at 5”", "“Alden, what did I say yesterday?”"], id: \.self) { Text($0) }
         }
         .font(.system(.body, design: .serif)).foregroundStyle(.white.opacity(0.6))
     }
@@ -224,8 +224,19 @@ struct MemoryView: View {
     @State private var confirming = false
 
     var body: some View {
-        let notes = assistant.notes(matching: search), people = assistant.people(), dictated = assistant.dictated()
+        let coming = assistant.comingReminders(), notes = assistant.notes(matching: search), people = assistant.people(), dictated = assistant.dictated()
         List {
+            if search.isEmpty, !coming.isEmpty {
+                Section("Coming up") {
+                    ForEach(coming) { r in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(r.text.isEmpty ? r.kind.rawValue.capitalized : r.text.prefix(1).uppercased() + r.text.dropFirst())
+                            Text(Clock.say(r.next(after: .now) ?? r.date) + (r.repeats == .daily ? ", every day" : r.repeats == .weekly ? ", every week" : "")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .onDelete { rows in rows.map { coming[$0].id }.forEach(assistant.cancelReminder) }
+                }
+            }
             if search.isEmpty, !dictated.isEmpty {
                 Section("Notes") {
                     ForEach(dictated) { n in
@@ -288,23 +299,39 @@ struct SettingsView: View {
     @State private var hasKey = Keychain.claudeKey != nil
     @State private var choosing = false
     @State private var restored: String?
+    @State private var folder = Backup.folderName
+    @State private var picking = Picking.file
+    private enum Picking { case file, folder }
 
     var body: some View {
         @Bindable var a = assistant
         Form {
-            Section("Voice") {
+            Section {
                 Picker("Voice", selection: $a.voiceChoice) { ForEach(VoiceChoice.allCases) { Text($0.rawValue.capitalized).tag($0) } }
                 Button("Hear it") { Task { await assistant.speak("Good evening. Everything is in order, which I find mildly suspicious.") } }
                     .disabled(!assistant.isOn)
                 Button("Teach my voice again") { dismiss(); Task { await assistant.beginEnrolment() } }
                 Picker("Voice check", selection: $a.strictness) { Text("Relaxed").tag(-1); Text("Normal").tag(0); Text("Strict").tag(1) }
                 LabeledContent("Other voices ignored", value: "\(assistant.ignoredVoices)")
-            }
+                Toggle("Let me interrupt", isOn: $a.talkOver)
+            } header: { Text("Voice") } footer: { Text("Say “\(Core.Character.name), stop” or ask something else while it's talking. Turn this off if it ever interrupts itself.") }
             Section {
+                Text("Hold the Action button, once you've set it to Wake Alden in the iPhone's Settings.")
+                Text("Say “Hey Siri, wake Alden”, or “Hey Siri, take a note with Alden”.")
+                Text("In Shortcuts, add an automation that runs Wake Alden, such as when you start charging or leave home.")
+            } header: { Text("Ways to wake me") } footer: { Text("iOS stops every app after a restart, or when you swipe it away. These bring it back.") }
+            Section {
+                if let name = folder {
+                    LabeledContent("Saved daily in", value: name)
+                    LabeledContent("Last saved", value: Backup.last?.formatted(.relative(presentation: .named)) ?? "Not yet")
+                    Button("Stop daily backups", role: .destructive) { Backup.forget(); folder = nil }
+                } else {
+                    Button("Back up daily to a folder") { picking = .folder; choosing = true }
+                }
                 ShareLink("Back up memories", item: Store.memoryFile).disabled(!FileManager.default.fileExists(atPath: Store.memoryFile.path))
-                Button("Restore a backup") { choosing = true }
+                Button("Restore a backup") { picking = .file; choosing = true }
                 if let restored { Text(restored).foregroundStyle(.secondary) }
-            } header: { Text("Backup") } footer: { Text("Deleting the app deletes its memories, so save a copy now and then. Anyone with the backup file can read it.") }
+            } header: { Text("Backup") } footer: { Text("Deleting the app deletes its memories, but not a backup in a folder you chose. Anyone with the backup file can read it.") }
             Section {
                 Toggle("Learn from what I say", isOn: $a.learns)
             } footer: { Text("Saves your own sentences as text. Other people's words and all sound are thrown away.") }
@@ -318,11 +345,20 @@ struct SettingsView: View {
                 }
             } header: { Text("Internet") } footer: { Text("Only the question is sent to Claude, never your memories. Claude charges your API account for each question.") }
             Section {
+                if let date = Expiry.date { LabeledContent("Refresh by", value: date.formatted(.dateTime.weekday().day().month().hour().minute())) }
                 if let problem = Brain.problem { Text(problem).foregroundStyle(Color.amber) } else { Text("Offline thinking is ready") }
                 if FileManager.default.fileExists(atPath: Store.logFile.path) { ShareLink("Share health log", item: Store.logFile) }
             } header: { Text("Health") } footer: { Text("The log holds times, battery, errors and voice check scores. It never contains your words.") }
         }
-        .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
+        .fileImporter(isPresented: $choosing, allowedContentTypes: picking == .folder ? [.folder] : [.data]) { result in
+            if picking == .folder {
+                do {
+                    let url = try result.get(), n = try assistant.backUp(to: url)
+                    folder = url.lastPathComponent
+                    restored = n == 0 ? "Daily backups are on." : "Daily backups are on. I also brought back \(n) memories saved there."
+                } catch { restored = "I couldn't use that folder. Try another, such as one in iCloud Drive." }
+                return
+            }
             do {
                 let n = try assistant.restore(from: result.get())
                 restored = n == 0 ? "Everything in that backup is already here." : "Restored \(n) memories."

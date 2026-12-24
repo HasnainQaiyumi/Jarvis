@@ -21,8 +21,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.personal.alden
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "0.1"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2"
+        CURRENT_PROJECT_VERSION: "2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS: "$(inherited) -lc++"
     info:
@@ -37,6 +37,8 @@ targets:
         UIBackgroundModes: [audio]
         NSMicrophoneUsageDescription: Alden listens for your voice. Sound is processed on this iPhone and never stored.
         NSSpeechRecognitionUsageDescription: Alden turns your speech into text on this iPhone.
+        NSContactsUsageDescription: Alden looks up who you ask to call or message. Contacts stay on this iPhone.
+        NSAlarmKitUsageDescription: Alden sets the alarms and timers you ask for, so they ring even on silent.
         NSFaceIDUsageDescription: Face ID keeps your memories private.
   AldenTests:
     type: bundle.unit-test
