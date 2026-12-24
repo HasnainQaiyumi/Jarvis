@@ -5,7 +5,7 @@ Status: approved. Version 0.1 is being built.
 Decisions made while building:
 - Voice and voice check run on sherpa-onnx 1.13.8, not FluidAudio. FluidAudio's Kokoro is documented to crash on iOS 26.4+ and 27, and uses American pronunciation.
 - sherpa-onnx 2.x is not used: it silently skips numbers and unknown names. Check this before upgrading.
-- sherpa-onnx 1.x includes eSpeak NG (GPL-3.0). Fine for private use; replace it before ever distributing the app.
+- sherpa-onnx 1.x includes eSpeak NG (GPL-3.0), so this project is licensed under GPL-3.0.
 - Note mode saves the owner's sentences word for word. Answers show the original words.
 
 **Goal:** a private, voice-first assistant on one iPhone 17 Pro Max that knows its owner, remembers
