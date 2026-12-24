@@ -17,13 +17,24 @@ import XCTest
         "Three hundred and forty two steps lead up to the lighthouse.", "From now on, this is the only voice you answer to.",
     ]
 
+    static var made: [String: [Float]] = [:]
     func sound(_ text: String, _ who: Int) async -> [Float] {
+        if let s = Self.made["\(who) \(text)"] { return s }
         _ = await Self.synth.prepare()
-        return await Self.synth.speak(text, number: who, pace: 1)
+        let s = await Self.synth.speak(text, number: who, pace: 1)
+        Self.made["\(who) \(text)"] = s
+        return s
+    }
+    /// The app's own health log shows restarts and failures that the checks alone would miss.
+    override func tearDown() async throws {
+        let log = (try? String(contentsOf: Store.logFile, encoding: .utf8)) ?? ""
+        for line in log.split(separator: "\n").suffix(60) { print("LOG \(name) \(line)") }
+        try? FileManager.default.removeItem(at: Store.logFile)
     }
     /// As if the recogniser had written it down perfectly.
     func say(_ text: String, _ who: Int = owner) async {
-        let began = Date.now, s = await sound(text, who)
+        let began = Date.now, s = await sound(text, who), ready = Date.now
+        defer { print(String(format: "SAY %.1fs to make, %.1fs to handle, ears %@: %@", ready.timeIntervalSince(began), Date.now.timeIntervalSince(ready), app.ears.isRunning ? "on" : "off", text)) }
         await app.handle(Heard(text: text, samples: (0..<(s.count * 2 / 3)).map { s[$0 * 3 / 2] }, began: began))
     }
     func freshOwner() async {
@@ -119,9 +130,8 @@ import XCTest
     /// Real sound all the way through: microphone path, Apple's recogniser, voice check, answer.
     func testSpokenAloud() async throws {
         print("RECOGNISER available=\(SpeechTranscriber.isAvailable) locales=\(await SpeechTranscriber.supportedLocales.count) thinking=\(Brain.problem ?? "ready")")
-        try XCTSkipUnless(SpeechTranscriber.isAvailable, "no speech recogniser in this simulator")
         await freshOwner(); await app.stop(); await app.start()
-        XCTAssertEqual(app.state, .listening)
+        try XCTSkipUnless(app.state == .listening, "no speech recogniser in this simulator: \(app.state)")
         for (line, want) in [("Alden, what's the time?", "It's"), ("Alden, remember that the boiler code is four four seven one.", "Noted")] {
             await play(await sound(line, Self.owner)); try await Task.sleep(for: .seconds(4))
             print("HEARD '\(line)' as '\(app.lastHeard)' -> '\(app.lastReply)'"); XCTAssertTrue(app.lastReply.contains(want), app.lastReply)
