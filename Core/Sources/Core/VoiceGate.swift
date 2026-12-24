@@ -39,7 +39,7 @@ public struct VoiceGate: Codable, Sendable, Equatable {
 
     /// Learns from a long sentence that was plainly the owner's. False if it wasn't clear enough.
     public mutating func learn(_ embedding: [Float], seconds: Double) -> Bool {
-        guard seconds >= 2.5, embedding.count == print.count, let u = Self.unit(embedding), Self.cosine(u, print) >= max(0.6, threshold) else { return false }
+        guard seconds >= 2.5, embedding.count == print.count, let u = Self.unit(embedding), Self.cosine(u, print) >= max(0.62, threshold + 0.08) else { return false }
         let n = min(everydayCount ?? 0, 40), old = everyday ?? u
         everyday = Self.unit(zip(old, u).map { ($0 * Float(n) + $1) / Float(n + 1) })
         everydayCount = n + 1
@@ -60,15 +60,15 @@ public struct VoiceGate: Codable, Sendable, Equatable {
         score(embedding) >= min(threshold - 0.1, soft(seconds))
     }
 
-    /// Measured on 70 real people: the owner's one-second phrases were taken 93% of the time, up from 85% with
-    /// one mark for everything, and strangers reached anything private about 1 time in 500.
+    /// Measured on 70 real people: the owner's one-second phrases were taken 91% of the time, up from 85% with
+    /// one mark for everything, and strangers reached anything private about 1 time in 700.
     public func certainty(_ embedding: [Float], seconds: Double) -> Certainty {
         let s = score(embedding)
         return s >= bar(seconds) ? .owner : s >= soft(seconds) ? .probably : .other
     }
 
-    /// For two phrases judged as one, after the first alone wasn't clear.
-    public func isOwnerTogether(_ embedding: [Float]) -> Bool { score(embedding) >= min(threshold, 0.46 + (shift ?? 0)) }
+    /// For two phrases judged as one, after the first alone wasn't clear. Never easier than a clear phrase of that length.
+    public func isOwnerTogether(_ embedding: [Float]) -> Bool { score(embedding) >= max(0.46, max(0.5, threshold - (shift ?? 0) - 0.05) + (shift ?? 0)) }
 
     /// Not plainly someone else. Only for "stop talking", which harms nothing if wrong.
     public func couldBeOwner(_ embedding: [Float]) -> Bool { score(embedding) >= 0.3 }

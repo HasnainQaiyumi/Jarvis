@@ -67,6 +67,8 @@ public enum Money {
 public enum MoneyQuestion {
     public static func answer(_ question: String) -> String? {
         let t = normalise(question)
+        // A size it couldn't place ("a few lakh") would make every sum wrong.
+        guard match(t, #"\b(hundred|thousand|lakhs?|lacs?|million|crores?|billion|trillion|dozen)\b"#) == nil else { return nil }
         return split(t) ?? loan(t) ?? savings(t) ?? percent(t) ?? arithmetic(t)
     }
 
@@ -74,25 +76,58 @@ public enum MoneyQuestion {
 
     static func normalise(_ s: String) -> String {
         var t = s.lowercased()
-        t = sub(t, #"(\d),(?=\d{3})"#, "$1")
+        t = sub(t, #"(\d),(?=\d)"#, "$1")
         t = sub(t, #"[$£€]|\b(dollars?|pounds?|euros?|dirhams?|rupees?|aed|usd|gbp|inr)\b"#, "")
         t = sub(t, #"\bper ?cent\b"#, "%")
+        t = worded(t)
+        t = sub(t, #"\b(?:an?|one|1) (year|month) and a half\b"#, "1.5 $1s")
         for (part, decimal) in [("1/2|½|and a half", "5"), ("1/4|¼|and a quarter", "25"), ("3/4|¾|and three quarters", "75")] {
             t = sub(t, #"\b(\d+) ?(?:\#(part))(?![\d/])"#, "$1.\(decimal)")
         }
         t = sub(t, #"(\d)\s+%"#, "$1%")
         t = sub(t, #"\b(an?|per|each|every) month\b"#, "monthly")
-        for (word, zeros) in [("k|thousand|grand", 1_000.0), ("m|million", 1_000_000.0)] {
-            while let m = match(t, #"\b\#(n) ?(?:\#(word))\b"#), let v = Double(m[1]), v < 1e9 {
-                t = t.replacingOccurrences(of: m[0], with: plain(v * zeros))
-            }
-        }
+        t = sized(t)
         return sub(t, #"\s+"#, " ")
     }
 
+    /// "twenty five" is 25, but only beside something that makes it a sum.
+    static func worded(_ s: String) -> String {
+        let ones = Clock.small.dropFirst().joined(separator: "|"), tens = Clock.tens.keys.joined(separator: "|")
+        guard let r = try? NSRegularExpression(pattern: "\\b(?:(\(tens))(?:[ -](\(Clock.small[1...9].joined(separator: "|"))))?|(\(ones)))\\b(?! (?:of|day|time|more thing)\\b)") else { return s }
+        var out = s
+        for m in r.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
+            guard let whole = Range(m.range, in: out) else { continue }
+            let n = out[whole].split(whereSeparator: { " -".contains($0) }).reduce(0) { $0 + (Clock.small.firstIndex(of: String($1)) ?? Clock.tens[String($1)] ?? 0) }
+            out.replaceSubrange(whole, with: String(n))
+        }
+        return out
+    }
+
+    private static let sizes: [(String, Double)] = [("k|thousand|grand", 1e3), ("lakhs?|lacs?", 1e5), ("m|million", 1e6), ("crores?|cr", 1e7), ("bn|billion", 1e9)]
+
+    /// "50 lakh" is 5000000, "2 hundred and 50 thousand" is 250000, "1 crore 20 lakh" is 12000000.
+    static func sized(_ s: String) -> String {
+        let names = sizes.map(\.0).joined(separator: "|")
+        var t = sub(s, #"\b(?:an?|one) (?=(?:hundred|\#(names))\b)"#, "1 ")
+        while let m = match(t, #"\b\#(n) hundred(?:(?: and)? (\d{1,2})(?![\d.%]| ?(?:years?|months?)))?\b"#), let v = Double(m[1]) {
+            t = t.replacingOccurrences(of: m[0], with: plain(v * 100 + (Double(m[2]) ?? 0)))
+        }
+        func size(_ w: String) -> Double { sizes.first { match(w, "^(\($0.0))$") != nil }?.1 ?? 1 }
+        while let m = match(t, #"\b\#(n) ?(\#(names))\b"#), let v = Double(m[1]) {
+            var whole = m[0], total = v * size(m[2]), last = size(m[2])
+            // Smaller parts that follow belong to it.
+            while let r = t.range(of: whole), let next = match(String(t[r.upperBound...]), #"^(?:,? and |,? )\#(n) ?(\#(names))\b"#), let x = Double(next[1]), size(next[2]) < last {
+                total += x * size(next[2]); last = size(next[2]); whole += next[0]
+            }
+            guard total < 1e15 else { break }
+            t = t.replacingOccurrences(of: whole, with: plain(total))
+        }
+        return t
+    }
+
     static func split(_ t: String) -> String? {
-        guard let m = match(t, #"\b(?:split|divide|share) \#(n) (?:between|among|amongst|by|with) (\d+)\b"#),
-            let total = Double(m[1]), let people = Int(m[2]), people > 0, t.contains("split") || t.contains("share"), count(t) == 2
+        guard let m = match(t, #"\b(?:split|divide|share) (?:(?:the |a )?bill of )?\#(n) (?:between|among|amongst|with) (\d+)\b"#) ?? match(t, #"\b(?:split|divide|share) \#(n) (\d+) ways\b"#),
+            let total = Double(m[1]), let people = Int(m[2]), people > 0, count(t) == 2
         else { return nil }
         return "That's \(Money.say(total / Double(people))) each."
     }
@@ -143,8 +178,12 @@ public enum MoneyQuestion {
     static func percent(_ t: String) -> String? {
         guard count(t) == 2 else { return nil }
         if let m = match(t, #"\#(n)% of \#(n)"#), let p = Double(m[1]), let x = Double(m[2]) { return "That's \(Money.say(x * p / 100))." }
+        if let m = match(t, #"\#(n)% (?:(tip|gst|vat|tax|service|service charge|discount) )?on (?:a |an |the )?(?:bill of |price of )?\#(n)"#), let p = Double(m[1]), let x = Double(m[3]) {
+            let part = x * p / 100, off = m[2] == "discount"
+            return "That's \(Money.say(part)), \(off ? "leaving" : "making") \(Money.say(off ? x - part : x + part))."
+        }
         if let m = match(t, #"\#(n)% off (?:of )?\#(n)"#), let p = Double(m[1]), let x = Double(m[2]) { return "That's \(Money.say(x * (1 - p / 100)))." }
-        if let m = match(t, #"add \#(n)% to \#(n)"#), let p = Double(m[1]), let x = Double(m[2]) { return "That's \(Money.say(x * (1 + p / 100)))." }
+        if let m = match(t, #"add \#(n)% (?:(?:tip|gst|vat|tax|service|service charge) )?to (?:a |an |the )?\#(n)"#), let p = Double(m[1]), let x = Double(m[2]) { return "That's \(Money.say(x * (1 + p / 100)))." }
         if let m = match(t, #"\#(n) (plus|minus) \#(n)%"#), let x = Double(m[1]), let p = Double(m[3]) {
             return "That's \(Money.say(x * (1 + (m[2] == "plus" ? p : -p) / 100)))."
         }
@@ -154,6 +193,14 @@ public enum MoneyQuestion {
     static func arithmetic(_ t: String) -> String? {
         // The whole question must be the sum, so "room 4 minus 2 chairs" stories are left alone.
         let q = #"^(?:what's |what is |whats |calculate |how much is )?\#(n) ?(plus|\+|minus|-|times|x|×|\*|multiplied by|divided by|over|/|÷) ?\#(n)\??\.?$"#
+        // "45 plus 55 plus 20", or all times: where the order can't matter.
+        for (ops, times) in [(#"(?:plus|\+|minus|-)"#, false), (#"(?:times|x|×|\*|multiplied by)"#, true)] {
+            guard let m = match(t.trimmingCharacters(in: .whitespaces), #"^(?:what's |what is |whats |calculate |how much is )?(\d[\d.]*(?: ?\#(ops) ?\d[\d.]*){2,8})\??\.?$"#) else { continue }
+            let numbers = m[1].split { !$0.isNumber && $0 != "." }.compactMap { Double($0) }
+            let minus = m[1].split { $0.isNumber || $0 == "." || $0 == " " }.map { $0 == "minus" || $0 == "-" }
+            guard let first = numbers.first, times || minus.count == numbers.count - 1 else { return nil }
+            return "That's \(Money.number(times ? numbers.reduce(1, *) : zip(numbers.dropFirst(), minus).reduce(first) { $0 + ($1.1 ? -$1.0 : $1.0) }))."
+        }
         guard let m = match(t.trimmingCharacters(in: .whitespaces), q), let a = Double(m[1]), let b = Double(m[3]) else { return nil }
         switch m[2] {
         case "plus", "+": return "That's \(Money.number(a + b))."
@@ -186,7 +233,8 @@ public enum MoneyQuestion {
 }
 
 func match(_ s: String, _ pattern: String, options: NSRegularExpression.Options = []) -> [String]? {
-    (try? NSRegularExpression(pattern: pattern, options: options)).flatMap { match(s, $0) }
+    guard let r = try? NSRegularExpression(pattern: pattern, options: options) else { assertionFailure("Bad pattern: \(pattern)"); return nil }
+    return match(s, r)
 }
 func match(_ s: String, _ r: NSRegularExpression) -> [String]? {
     guard let m = r.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) else { return nil }
@@ -194,5 +242,6 @@ func match(_ s: String, _ r: NSRegularExpression) -> [String]? {
 }
 
 func sub(_ s: String, _ pattern: String, _ with: String) -> String {
-    s.replacingOccurrences(of: pattern, with: with, options: .regularExpression)
+    assert((try? NSRegularExpression(pattern: pattern)) != nil, "Bad pattern: \(pattern)")
+    return s.replacingOccurrences(of: pattern, with: with, options: .regularExpression)
 }

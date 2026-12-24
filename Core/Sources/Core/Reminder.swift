@@ -3,7 +3,11 @@ import Foundation
 /// Something to be told about later.
 public struct Reminder: Codable, Sendable, Equatable, Identifiable {
     public enum Kind: String, Codable, Sendable { case reminder, alarm, timer }
-    public enum Repeats: Codable, Sendable, Equatable { case daily, weekly }
+    public enum Repeats: Codable, Sendable, Equatable {
+        case daily, weekly, weekdays, monthly
+        /// "every day"
+        public var name: String { switch self { case .daily: "every day"; case .weekly: "every week"; case .weekdays: "every weekday"; case .monthly: "every month" } }
+    }
     public let id: UUID
     public let kind: Kind
     /// What it's about: "call the dentist". Empty for a plain alarm or timer.
@@ -21,7 +25,10 @@ public struct Reminder: Codable, Sendable, Equatable, Identifiable {
         guard date <= now else { return date }
         var parts = calendar.dateComponents([.hour, .minute], from: date)
         if repeats == .weekly { parts.weekday = calendar.component(.weekday, from: date) }
-        return calendar.nextDate(after: now, matching: parts, matchingPolicy: .nextTime)
+        if repeats == .monthly { parts.day = calendar.component(.day, from: date) }
+        guard var next = calendar.nextDate(after: now, matching: parts, matchingPolicy: .nextTime) else { return nil }
+        while repeats == .weekdays, calendar.isDateInWeekend(next), let later = calendar.nextDate(after: next, matching: parts, matchingPolicy: .nextTime) { next = later }
+        return next
     }
 
     /// Said aloud, or shown, when it's due.
@@ -39,9 +46,13 @@ public enum ReminderRequest: Equatable, Sendable {
     case set(Reminder.Kind, text: String, date: Date, repeats: Reminder.Repeats?)
     /// Understood, except for when.
     case needsTime(Reminder.Kind, text: String)
+    /// A day or repeat it can't work with. Better to say so than to set the wrong one.
+    case unclear(Reminder.Kind)
     case list(Reminder.Kind?)
     /// Everything of a kind when `about` is nil.
     case cancel(Reminder.Kind?, about: String?)
+    /// Silence one that's ringing. If none is, it means cancel.
+    case stop(Reminder.Kind)
 }
 
 extension ReminderRequest {
@@ -53,26 +64,43 @@ extension ReminderRequest {
         let please = "^(?:please )?(?:can you |could you |would you |will you )?(?:please )?"
         let kinds = "(reminders?|alarms?|timers?)"
 
-        if let x = m("^(?:what|which|tell me|read|list|show)(?: me)?(?: are| is|'s)?(?: all)?(?: of)?(?: my| the| any)? ?\(kinds)(?: do i have| have i (?:got|set)| are set| are there)?(?: set| left)?$") ?? m("^(?:do i have|have i got|are there) (?:any |a )?\(kinds)(?: set)?$") {
+        if let x = m("^(?:what|which|tell me|read(?: out)?|list|show)(?: me)?(?: are| is|'s)?(?: all)?(?: of)?(?: my| the| any)? ?\(kinds)(?: do i have| have i (?:got|set)| are set| are there)?(?: set| left)?(?: for)?(?: today| tomorrow| this week)?$") ?? m("^(?:do i have|have i got|are there|is there) (?:any |an? )?\(kinds)(?: set)?(?: for)?(?: today| tomorrow)?$") ?? m("^what's on my \(kinds)$") {
             return .list(kind(x[1]))
         }
         if m("^(?:how long|how much time)(?: is| have i got| do i have)?(?: left)?(?: on)?(?: my| the)? ?(?:timer)?(?: left)?(?: on (?:my|the) timer)?$") != nil, m("left|timer") != nil { return .list(.timer) }
+        if m("^(?:what time|when)(?: is|'s)(?: my| the)? alarm(?: set)?(?: for)?$") != nil { return .list(.alarm) }
+        if let x = m("\(please)(?:stop|turn off|switch off|silence)(?: my| the| that)? ?(alarm|timer)$") ?? m("\(please)(?:turn|switch)(?: my| the| that)? (alarm|timer) off$") { return .stop(kind(x[1])) }
         if let x = m("\(please)(?:cancel|delete|remove|clear|stop|turn off|switch off)(?: all)?(?: of)?(?: my| the| that)? ?\(kinds)$") { return .cancel(kind(x[1]), about: nil) }
         if let x = m("\(please)(?:cancel|delete|remove|clear|turn off)(?: my| the| that)? \(kinds) (?:about|to|for|called|at|on) (.+)$") { return .cancel(kind(x[1]), about: x[2]) }
         if let x = m("\(please)(?:cancel|delete|remove|clear|turn off)(?: my| the| that)? (.+?) \(kinds)$") { return .cancel(kind(x[2]), about: x[1]) }
 
         // "Set a 10 minute timer", "set a timer for 10 minutes for the pasta", "timer 5 minutes"
-        if let x = m("\(please)(?:set |start |give me |put on )?(?:me )?(?:a |an |my |another )?(?:(.+?) )?timer(?: for| of)?(?: (.+))?$"), m("^(?:what|who|why|how|when|where|is|the)\\b") == nil {
-            let rest = [x[1], x[2]].filter { !$0.isEmpty }.joined(separator: " ")
-            guard let (seconds, label) = Clock.duration(in: rest) else { return .needsTime(.timer, text: "") }
+        if let x = m("\(please)(?:set |start |give me |put on |put |i need )?(?:me )?(?:a |an |my |another )?(?:(.+?) )?timer(?: on)?(?: for| of)?(?: (.+))?$"), m("^(?:what|who|why|how|when|where|is|the)\\b") == nil {
+            let rest = [x[1], x[2]].filter { !$0.isEmpty }.joined(separator: " "), asked = m("\(please)(?:set|start|give me|put|i need)\\b") != nil
+            if corrected(rest) { return .needsTime(.timer, text: "") }
+            guard let (seconds, label) = Clock.duration(in: rest) else { return asked || rest.isEmpty ? .needsTime(.timer, text: "") : nil }
             return .set(.timer, text: tidy(label), date: now.addingTimeInterval(seconds), repeats: nil)
         }
-        if let x = m("\(please)(?:wake me(?: up)?|set (?:me )?(?:an |my |another )?alarm|alarm)(?: (.+))?$") {
-            guard let found = Clock.moment(in: x[1], now: now, calendar: calendar, waking: true) else { return .needsTime(.alarm, text: "") }
+        if let x = m("\(please)(?:wake me(?: up)?(?! before you)(?: early)?|(?:set|put|i need) (?:me )?(?:up )?(?:an |my |the |another )?alarm(?: on)?|alarm)(?: (.+))?$") ?? m("\(please)set (?:me )?(?:an? |my |the )?(\\d.*?) alarm$") {
+            if corrected(x[1]) { return .needsTime(.alarm, text: "") }
+            guard let found = Clock.moment(in: x[1], now: now, calendar: calendar, waking: true) else {
+                return Clock.hasDate(x[1]) ? .unclear(.alarm) : x[1].isEmpty || m("^(?:.* )?(?:wake|set|put|need) ") != nil ? .needsTime(.alarm, text: "") : nil
+            }
+            guard !Clock.hasDate(found.rest) else { return .unclear(.alarm) }
             return .set(.alarm, text: tidy(found.rest), date: found.date, repeats: found.repeats)
         }
-        if let x = m("\(please)(?:remind me|set (?:me )?a reminder|make a reminder|add a reminder|reminder)(?: (.+))?$") {
-            guard let found = Clock.moment(in: x[1], now: now, calendar: calendar) else { return .needsTime(.reminder, text: tidy(x[1])) }
+        if let x = m("\(please)(?:remind me|set (?:me )?a reminder|make a reminder|add a reminder|create a reminder|reminder)(?: (.+))?$"), m("^reminder that\\b") == nil {
+            if corrected(x[1]) { return .unclear(.reminder) }
+            // "At 5 to ask about Monday's meeting": the time comes first, so what follows is what it's about.
+            if let parts = match(x[1], #"^(.+?) ((?:to|that|about) (?!\d).+)$"#, options: .caseInsensitive), Clock.hasHour(parts[1]) {
+                var about = parts[2], when = parts[1]
+                if let end = match(about, "(?i)" + Clock.trailingDay) { about = String(about.dropLast(end[0].count)); when += " " + end[0] }
+                if let found = Clock.moment(in: when, now: now, calendar: calendar) {
+                    return Clock.hasDate(found.rest) ? .unclear(.reminder) : .set(.reminder, text: tidy(about), date: found.date, repeats: found.repeats)
+                }
+            }
+            guard let found = Clock.moment(in: x[1], now: now, calendar: calendar) else { return Clock.hasDate(x[1]) ? .unclear(.reminder) : .needsTime(.reminder, text: tidy(x[1])) }
+            guard !Clock.hasDate(found.rest) else { return .unclear(.reminder) }
             return .set(.reminder, text: tidy(found.rest), date: found.date, repeats: found.repeats)
         }
         return nil
@@ -81,17 +109,20 @@ extension ReminderRequest {
     /// The answer to "when?", put together with what was asked before.
     public static func complete(_ kind: Reminder.Kind, text: String, with answer: String, now: Date = .now, calendar: Calendar = .current) -> ReminderRequest? {
         let a = Clock.digits(answer.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)))
-        if kind != .timer, let m = Clock.moment(in: a, now: now, calendar: calendar, waking: kind == .alarm) { return .set(kind, text: text, date: m.date, repeats: m.repeats) }
+        if kind != .timer, let m = Clock.moment(in: a, now: now, calendar: calendar, waking: kind == .alarm), !Clock.hasDate(m.rest) { return .set(kind, text: text, date: m.date, repeats: m.repeats) }
         return Clock.duration(in: a).map { .set(kind, text: text, date: now.addingTimeInterval($0.seconds), repeats: nil) }
     }
+
+    /// "At 3, no sorry, at 4": two times, so ask rather than pick one.
+    private static func corrected(_ s: String) -> Bool { match(s, #"\d.*\b(no|sorry|actually|i mean|make (it|that)|or rather)\b.*\d"#, options: .caseInsensitive) != nil }
 
     private static func kind(_ s: String) -> Reminder.Kind { s.lowercased().hasPrefix("a") ? .alarm : s.lowercased().hasPrefix("t") ? .timer : .reminder }
 
     /// "to call Sara" becomes "call Sara".
     private static func tidy(_ s: String) -> String {
-        var out = s.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        var out = sub(s, #"\s+"#, " ").trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         while true {
-            let next = sub(sub(out, "(?i)^(to|that|about|for|a|an|the|of|and)\\b\\s*", ""), "(?i)\\s+(at|on|in|for|by|and|to)$", "").trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            let next = sub(sub(out, "(?i)^(to|that|about|for|a|an|the|of|and)\\b\\s*", ""), "(?i)\\s+(at|for|by|and|to|ok|okay)$", "").trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
             if next == out { return out }
             out = next
         }
@@ -100,24 +131,44 @@ extension ReminderRequest {
 
 /// Reads times and lengths of time out of speech.
 public enum Clock {
-    private static let small = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
+    static let small = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
         "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
-    private static let tens = ["twenty": 20, "thirty": 30, "forty": 40, "fifty": 50]
+    static let tens = ["twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90]
     private static let days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
     private static let months = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+
+    private static let ordinals = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth",
+        "sixteenth", "seventeenth", "eighteenth", "nineteenth", "twentieth", "twenty first", "twenty second", "twenty third", "twenty fourth", "twenty fifth", "twenty sixth",
+        "twenty seventh", "twenty eighth", "twenty ninth", "thirtieth", "thirty first"]
+
+    /// Words about a day that were left over, so the day wasn't fully understood.
+    static func hasDate(_ s: String) -> Bool {
+        match(s, "(?i)\\b(?:(?:next|this|coming|following) (?:week|month|year|weekend)|every|weekly|monthly|yearly|hourly|weekdays?|weekends?|fortnight|(?:the )?\\d{1,2}(?:st|nd|rd|th)|\\d{1,2}/\\d{1,2}|(?:the|this) weekend|christmas|easter|(?:on |by |next )(?:\(days.joined(separator: "|"))))\\b(?!')") != nil
+    }
+    /// A clock time or a length of time, not only a day.
+    static func hasHour(_ s: String) -> Bool {
+        match(s, #"(?i)\b(?:at|by|around) \d|\d ?(?:a|p)\.?m\b|\d:\d\d|o'?clock|\bnoon\b|midday|midnight|\b(?:past|to) \d|\b(?:in|after) \d"#) != nil
+    }
+    /// A day said at the very end: "at 5 to call mum tomorrow".
+    static let trailingDay = " (?:(?:the )?day after tomorrow|tomorrow(?: morning| afternoon| evening| night)?|today|tonight|this (?:morning|afternoon|evening)|(?:on|next|this|every) (?:\(days.joined(separator: "|")))|every (?:day|weekday)|on the \\d{1,2}(?:st|nd|rd|th))$"
 
     /// "twenty five" becomes "25". Only where a time or length follows from it, so "call one of the boys" is left alone.
     static func digits(_ s: String) -> String {
         let unit = "(?=[ -]*(?:seconds?|minutes?|mins?|hours?|days?|weeks?|o'?clock|a\\.?m|p\\.?m|thirty|fifteen|forty|(?:in the )?(?:morning|afternoon|evening)|at night|tomorrow|today|tonight|every|on|past|to\\b)|[ ,.]*$)"
         let ones = small.dropFirst().joined(separator: "|"), ten = tens.keys.joined(separator: "|")
-        var out = sub(s, "(?i)\\b(an? )?half (an )?hour\\b", "30 minutes")
+        var out = sub(s, "(?i)\\bthree quarters of an hour\\b", "45 minutes")
+        out = sub(out, "(?i)\\b(an? )?half (an )?hour\\b", "30 minutes")
+        out = sub(out, "(?i)\\b(an|one) hour and a quarter\\b", "75 minutes")
+        for (i, word) in ordinals.enumerated().reversed() { out = sub(out, "(?i)\\b(on |by )?the \(word.replacingOccurrences(of: " ", with: "[ -]"))(?=(?: of)? (?:\(months.joined(separator: "|")))\\b| (?:at|to|in the)\\b|[ ,.]*$)", "$1the \(i + 1)th") }
         out = sub(out, "(?i)\\b(an|one) hour and a half\\b", "90 minutes")
-        out = sub(out, "(?i)\\ba quarter of an hour\\b", "15 minutes")
+        out = sub(out, "(?i)\\b(a )?quarter of an hour\\b", "15 minutes")
         out = sub(out, "(?i)\\b(an|a) (hour|minute|day|week)\\b", "1 $2")
         out = sub(out, "(?i)\\ba couple of (hours|minutes|days)\\b", "2 $1")
+        out = sub(out, "(?i)\\b(?:a|one|1) hundred(?: and)? (?=(?:\(ten)|\(ones))\\b[ a-z-]*(?:seconds|minutes))", "100 + ")
+        out = sub(out, "(?i)\\b(?:a|one) hundred (?=seconds|minutes)", "100 ")
         func value(_ w: String) -> Int? { small.firstIndex(of: w) ?? tens[w] }
         // After "at", "in", "for" and "past", a number is a time or a length.
-        for lead in ["(?<=\\bat |\\bin |\\bfor |\\bpast |\\bto |\\bby |\\baround )", ""] {
+        for lead in ["(?<=\\bat |\\bin |\\bfor |\\bpast |\\bto |\\bby |\\bhalf |\\bafter |\\baround )", ""] {
             let tail = lead.isEmpty ? unit : "\\b"
             guard let r = try? NSRegularExpression(pattern: "(?i)\(lead)\\b(?:(\(ten))[ -](\(small[1...9].joined(separator: "|")))|(\(ten)|\(ones)))\\b\(tail)") else { continue }
             var from = out.startIndex
@@ -128,6 +179,13 @@ public enum Clock {
                 from = out.index(out.startIndex, offsetBy: at + n.count)
             }
         }
+        while let m = match(out, #"100 \+ (\d+)(?: (\d)(?= ))?"#) { out = out.replacingOccurrences(of: m[0], with: String(100 + (Int(m[1]) ?? 0) + (Int(m[2]) ?? 0))) }
+        out = sub(out, "(?i)\\b(\\d+) (hour|minute)s? (?:and )?(5|10|15|20|25|30|35|40|45|50|55)\\b(?! ?(?:min|sec|hour|day|:))", "$1 $2 $3 sub$2")
+        out = out.replacingOccurrences(of: "subhour", with: "minutes").replacingOccurrences(of: "subminute", with: "seconds")
+        // "At 1745" and "for 730" are times when nothing else follows them.
+        out = sub(out, "(?i)\\b(at|for|by) (\\d{1,2})([0-5]\\d)(?= (?:to|tomorrow|today|tonight|every|on|in the)\\b|[ .]*$)", "$1 $2:$3")
+        out = sub(out, "(?i)\\bhalf (\\d{1,2})\\b(?! ?(?:min|sec|hour|day))", "half past $1")
+        out = sub(out, "(?i)\\b(at|by|for|around) (\\d{1,2}) (?:o |oh )?([1-5]\\d)\\b(?! ?(?:min|sec|hour|day|people|%))", "$1 $2:$3")
         out = sub(out, "(?i)\\b(\\d+) and a half (minutes|hours|days)\\b", "$1.5 $2")
         // "7 thirty" is 7:30.
         for (word, n) in [("thirty", "30"), ("fifteen", "15"), ("forty[ -]five", "45"), ("30", "30"), ("15", "15"), ("45", "45")] { out = sub(out, "(?i)\\b(\\d{1,2}) \(word)\\b(?! ?(?:min|sec|hour|day|second))", "$1:\(n)") }
@@ -137,7 +195,7 @@ public enum Clock {
     /// The length of time in the text and what's left without it: "10 minutes for the pasta".
     static func duration(in s: String) -> (seconds: Double, rest: String)? {
         let one = #"(\d+(?:\.\d+)?)[ -]*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?)\b"#
-        guard let whole = match(s, "(?i)(?:\\b(?:in|for|of)\\s+)?\\b\(one)(?:(?:,? and |,? )\(one))?(?: and a half)?(?: from now)?") else { return nil }
+        guard let whole = match(s, "(?i)(?:\\b(?:in|for|of|after)\\s+)?\\b\(one)(?:(?:,? and |,? )\(one))?(?: and a half)?(?: from now)?") else { return nil }
         func size(_ n: String, _ unit: String) -> Double {
             guard let x = Double(n) else { return 0 }
             return x * (unit.lowercased().hasPrefix("s") ? 1 : unit.lowercased().hasPrefix("m") ? 60 : unit.lowercased().hasPrefix("h") ? 3_600 : unit.lowercased().hasPrefix("d") ? 86_400 : 604_800)
@@ -161,12 +219,30 @@ public enum Clock {
         func ahead(_ n: Int) -> Date { calendar.date(byAdding: .day, value: n, to: today) ?? today }
         func following(_ name: String) -> Date { let want = days.firstIndex(of: name.lowercased()) ?? 0; return ahead((want - calendar.component(.weekday, from: now) + 1 + 7) % 7) }
 
-        if !(match(s, #"(?i)\bevery\b"#) != nil), let d = duration(in: s), match(s, #"(?i)\b(in\s+\d|\d+[ -]*\w+ from now)"#) != nil {
+        /// The next 28th, or the one next month.
+        func numbered(_ s: String, skip: Bool = false) -> Date? {
+            guard let n = Int(s), (1...31).contains(n), let first = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) else { return nil }
+            for i in (skip ? 1 : 0)...(skip ? 1 : 3) {
+                guard let month = calendar.date(byAdding: .month, value: i, to: first), let d = calendar.date(byAdding: .day, value: n - 1, to: month),
+                    calendar.component(.day, from: d) == n, d >= today, d > today || !passed(d) else { continue }
+                return d
+            }
+            return nil
+        }
+        /// Today's date with a time that has gone, so it means next month.
+        func passed(_ d: Date) -> Bool {
+            guard let m = match(rest, #"(?i)\b(\d{1,2})(?::(\d\d))? ?(a|p)\.?m\b"#), let t = calendar.date(bySettingHour: half(Int(m[1]) ?? 0, m[3]), minute: Int(m[2]) ?? 0, second: 0, of: d) else { return false }
+            return t <= now
+        }
+        if !(match(s, #"(?i)\bevery\b"#) != nil), let d = duration(in: s), match(s, #"(?i)\b((?:in|after)\s+\d|\d+[ -]*\w+ from now)"#) != nil {
             return (now.addingTimeInterval(d.seconds), nil, d.rest)
         }
         if let m = take("\\b(?:every|each) (\(names))\\b") { repeats = .weekly; day = following(m[1]) }
+        else if let m = take("\\b(?:every week|weekly)(?: on)? (\(names))s?\\b") ?? take("\\b(?:on )?(\(names))s\\b") { repeats = .weekly; day = following(m[1]) }
+        else if take(#"\b(?:every weekday|(?:on )?weekdays|every working day|(?:every )?monday (?:to|through) friday)\b"#) != nil { repeats = .weekdays }
+        else if let m = take(#"\b(?:every month on the|on the|the) (\d{1,2})(?:st|nd|rd|th)(?: of)? (?:every|each) month\b"#) ?? take(#"\bevery month (?:on )?the (\d{1,2})(?:st|nd|rd|th)\b"#) { repeats = .monthly; day = numbered(m[1]); if day == nil { return nil } }
         else if let m = take(#"\b(?:every|each) (day|morning|afternoon|evening|night)\b|\bdaily\b"#) { repeats = .daily; part = m[1] == "day" ? nil : m[1].lowercased() }
-        else if take(#"\bthe day after tomorrow\b"#) != nil { day = ahead(2) }
+        else if take(#"\b(?:the )?day after tomorrow\b"#) != nil { day = ahead(2) }
         else if let m = take(#"\btomorrow(?: (morning|afternoon|evening|night))?\b"#) { day = ahead(1); part = m[1].lowercased() }
         else if take(#"\btonight\b"#) != nil { day = today; part = "night" }
         else if let m = take(#"\bthis (morning|afternoon|evening)\b"#) { day = today; part = m[1].lowercased() }
@@ -174,6 +250,8 @@ public enum Clock {
         else if let m = take("\\b(?:on |this |next )?(\(names))(?: (morning|afternoon|evening|night))?\\b") {
             day = following(m[1]); part = m[2].lowercased()
             if day == today, m[0].lowercased().contains("next") { day = ahead(7) }
+        } else if let m = take(#"\b(?:on |by )?the (\d{1,2})(?:st|nd|rd|th)?(?: of)? (next|this) month\b"#) ?? take("(?<!(?:\(monthNames)) )\\b(?:on |by )?the (\\d{1,2})(?:st|nd|rd|th)\\b(?!(?: of)? (?:\(monthNames)))") {
+            day = numbered(m[1], skip: m.count > 2 && m[2].lowercased() == "next"); if day == nil { return nil }
         } else if let m = take("\\b(?:on )?(?:the )?(\\d{1,2})(?:st|nd|rd|th)?(?: of)? (\(monthNames))\\b") ?? take("\\b(?:on )?(\(monthNames)) (?:the )?(\\d{1,2})(?:st|nd|rd|th)?\\b") {
             let monthFirst = Int(m[1]) == nil, number = Int(monthFirst ? m[2] : m[1]) ?? 0
             let month = (months.firstIndex(of: (monthFirst ? m[1] : m[2]).lowercased()) ?? 0) + 1
@@ -211,20 +289,27 @@ public enum Clock {
         }
         func at(_ d: Date, _ h: Int) -> Date { calendar.date(bySettingHour: h, minute: minute, second: 0, of: d) ?? d }
 
+        func weekday(_ d: Date) -> Date {
+            var d = d
+            while repeats == .weekdays, calendar.isDateInWeekend(d), let next = calendar.date(byAdding: .day, value: 1, to: d) { d = next }
+            return d
+        }
+
         if fixed || hour == nil {
             var d = at(day ?? today, h)
             if d <= now {
                 if repeats == .weekly { d = calendar.date(byAdding: .day, value: 7, to: d) ?? d }
-                else if day == nil || repeats == .daily { d = calendar.date(byAdding: .day, value: 1, to: d) ?? d }
+                else if repeats == .monthly { d = calendar.date(byAdding: .month, value: 1, to: d) ?? d }
+                else if day == nil || repeats == .daily || repeats == .weekdays { d = calendar.date(byAdding: .day, value: 1, to: d) ?? d }
                 else if hour == nil, part == nil, calendar.isDate(d, inSameDayAs: now) { return nil }  // "today", with no time
                 else if day != today { d = calendar.date(byAdding: .day, value: 7, to: d) ?? d } else { return nil }
             }
-            return (d, repeats, rest)
+            return (weekday(d), repeats, rest)
         }
         if waking, (4...11).contains(h) {
             var d = at(day ?? today, h)
-            if d <= now { d = calendar.date(byAdding: .day, value: repeats == .weekly ? 7 : 1, to: d) ?? d }
-            return (d, repeats, rest)
+            if d <= now { d = calendar.date(byAdding: repeats == .monthly ? .month : .day, value: repeats == .weekly ? 7 : 1, to: d) ?? d }
+            return (weekday(d), repeats, rest)
         }
         // "At 5" with nothing else: whichever 5 comes next. On another day, or every day, a sensible waking hour.
         if day == nil || day == today, repeats == nil {
@@ -233,8 +318,8 @@ public enum Clock {
         }
         if h < 7 { h += 12 }
         var d = at(day ?? today, h)
-        if d <= now { d = calendar.date(byAdding: .day, value: repeats == .daily ? 1 : 7, to: d) ?? d }
-        return (d, repeats, rest)
+        if d <= now { d = calendar.date(byAdding: repeats == .monthly ? .month : .day, value: repeats == .weekly || repeats == nil ? 7 : 1, to: d) ?? d }
+        return (weekday(d), repeats, rest)
     }
 
     private static func half(_ h: Int, _ letter: String) -> Int { letter.lowercased() == "p" ? (h < 12 ? h + 12 : h) : (h == 12 ? 0 : h) }
@@ -281,6 +366,10 @@ public final class ReminderList {
     public func coming(_ kind: Reminder.Kind? = nil, now: Date = .now, calendar: Calendar = .current) -> [Reminder] {
         all.compactMap { r in r.next(after: now, calendar: calendar).map { (r, $0) } }.filter { kind == nil || $0.0.kind == kind }.sorted { $0.1 < $1.1 }.map(\.0)
     }
+    /// Whether one of these went off in the last couple of minutes.
+    public func justWentOff(_ kind: Reminder.Kind, now: Date = .now, calendar: Calendar = .current) -> Bool {
+        all.contains { r in r.kind == kind && (r.next(after: now.addingTimeInterval(-120), calendar: calendar).map { $0 <= now } ?? false) }
+    }
     /// Clears one-offs that went off more than a day ago.
     public func tidy(now: Date = .now) { try? save(all.filter { $0.repeats != nil || $0.date > now.addingTimeInterval(-86_400) }) }
 
@@ -292,7 +381,9 @@ public final class ReminderList {
         let named = coming.filter { !wanted.isEmpty && wanted.isSubset(of: Set(Memory.words($0.text))) }
         if !named.isEmpty { return named }
         guard let when = Clock.moment(in: "at " + Clock.digits(about), now: now, calendar: calendar) else { return [] }
-        return coming.filter { r in r.next(after: now, calendar: calendar).map { calendar.component(.hour, from: $0) % 12 == calendar.component(.hour, from: when.date) % 12 && calendar.component(.minute, from: $0) == calendar.component(.minute, from: when.date) } ?? false }
+        // "The 7 a.m. alarm" is not the one at 7 in the evening.
+        let exact = match(about, #"(?i)\d ?(a|p)\.?m\b|morning|evening|night|noon"#) != nil
+        return coming.filter { r in r.next(after: now, calendar: calendar).map { calendar.component(.hour, from: $0) % (exact ? 24 : 12) == calendar.component(.hour, from: when.date) % (exact ? 24 : 12) && calendar.component(.minute, from: $0) == calendar.component(.minute, from: when.date) } ?? false }
     }
 
     /// "Two reminders: call Sara, tomorrow at 9 a.m.; and ..."
@@ -302,7 +393,7 @@ public final class ReminderList {
         let lines = list.prefix(5).map { r -> String in
             let next = r.next(after: now, calendar: calendar) ?? r.date
             if r.kind == .timer { return "\(r.text.isEmpty ? "" : r.text + ", ")\(Clock.say(seconds: next.timeIntervalSince(now))) left" }
-            let again = r.repeats == .daily ? ", every day" : r.repeats == .weekly ? ", every week" : ""
+            let again = r.repeats.map { ", " + $0.name } ?? ""
             return (r.text.isEmpty ? "" : r.text + ", ") + Clock.say(next, now: now, calendar: calendar) + again
         }
         let more = list.count > 5 ? "; and \(list.count - 5) more" : ""

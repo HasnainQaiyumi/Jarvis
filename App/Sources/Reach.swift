@@ -11,6 +11,7 @@ struct Reach {
     /// Everyone in Contacts with a number, or nil if not allowed to look. Replaced in tests.
     var contacts: () async -> [Contact]? = { await Reach.read() }
     var asksFirst: () -> Bool = { CNContactStore.authorizationStatus(for: .contacts) == .notDetermined }
+    var limited: () -> Bool = { CNContactStore.authorizationStatus(for: .contacts) == .limited }
     var open: (URL, String) async -> Void = { await Reach.go($0, $1) }
 
     /// What to say, and what to do once it's been said.
@@ -27,7 +28,9 @@ struct Reach {
             // The same person may be saved twice, or have a nickname too.
             var numbers = Set<String>()
             let matches = all.filter { names.contains($0.name) }.filter { numbers.insert(Self.dialled($0.number)).inserted }
-            guard let one = matches.first else { return ("I can't find \(wanted) in your contacts.", nil) }
+            guard let one = matches.first else {
+                return (limited() ? "I can't find \(wanted). I can only see some of your contacts; you can allow them all in the iPhone's Settings." : "I can't find \(wanted) in your contacts.", nil)
+            }
             guard matches.count == 1 else {
                 let different = Set(matches.map(\.name)).sorted()
                 guard different.count > 1 else { return ("There are \(matches.count) contacts called \(one.name), so I can't tell which you mean.", nil) }
@@ -45,9 +48,19 @@ struct Reach {
         guard let url = URL(string: link) else { return ("That number doesn't look right.", nil) }
         let label = message == nil ? "Call \(found.name)" : "Message \(found.name)"
         let front = UIApplication.shared.applicationState == .active, open = open
+        if !front, await UNUserNotificationCenter.current().notificationSettings().authorizationStatus != .authorized { return ("With the screen off I need notifications for that. Open me and ask again.", nil) }
         let reply = message == nil ? (front ? "Calling \(found.name)." : "Tap the notification to call \(found.name).")
             : (front ? "Here's the message to \(found.name). Press send if it's right." : "Tap the notification to send it to \(found.name).")
         return (reply, { await open(url, label) })
+    }
+
+    /// ChatGPT's own voice can only run inside ChatGPT, so this opens it there, through a shortcut the owner makes once.
+    static let shortcut = "Talk to ChatGPT"
+    func handOver() async -> (reply: String, action: (() async -> Void)?) {
+        guard let name = Self.shortcut.addingPercentEncoding(withAllowedCharacters: .alphanumerics), let url = URL(string: "shortcuts://run-shortcut?name=\(name)") else { return ("I can't open that.", nil) }
+        let front = UIApplication.shared.applicationState == .active, open = open
+        if !front, await UNUserNotificationCenter.current().notificationSettings().authorizationStatus != .authorized { return ("With the screen off I need notifications for that. Open me and ask again.", nil) }
+        return (front ? "Handing you over." : "Tap the notification and I'll hand you over.", { await open(url, "Talk to ChatGPT") })
     }
 
     /// Plain digits. An extension is left off, or it would run into the number itself.
@@ -75,7 +88,7 @@ struct Reach {
     private static func go(_ url: URL, _ label: String) async {
         if UIApplication.shared.applicationState == .active { await UIApplication.shared.open(url); return }
         let content = UNMutableNotificationContent()
-        content.title = label; content.body = "Tap to continue."; content.userInfo = ["link": url.absoluteString]
+        content.title = label; content.body = "Tap to continue."; content.sound = .default; content.userInfo = ["link": url.absoluteString]
         try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "reach", content: content, trigger: nil))
     }
 }
@@ -85,7 +98,7 @@ final class Taps: NSObject, UNUserNotificationCenterDelegate, Sendable {
     static let shared = Taps()
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions { [.banner, .sound, .list] }
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive r: UNNotificationResponse) async {
-        guard let link = r.notification.request.content.userInfo["link"] as? String, let url = URL(string: link), ["tel", "sms"].contains(url.scheme) else { return }
+        guard let link = r.notification.request.content.userInfo["link"] as? String, let url = URL(string: link), ["tel", "sms", "shortcuts"].contains(url.scheme) else { return }
         _ = await MainActor.run { Task { await UIApplication.shared.open(url) } }
     }
 }

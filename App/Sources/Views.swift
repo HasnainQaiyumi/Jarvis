@@ -24,6 +24,16 @@ struct RootView: View {
     }
 }
 
+/// Face ID, or the passcode.
+@MainActor func unlock(_ reason: String) async -> Bool {
+    #if DEBUG
+    if UserDefaults.standard.string(forKey: "scene") != nil { return true }
+    #endif
+    do { return try await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) } catch LAError.passcodeNotSet {
+        return true  // A phone with no passcode has nothing to check against.
+    } catch { return false }
+}
+
 struct HomeView: View {
     @Environment(Assistant.self) private var assistant
     @Environment(\.scenePhase) private var phase
@@ -44,9 +54,12 @@ struct HomeView: View {
                         VoiceLine().frame(height: 140)
                         Text(status).font(.headline).foregroundStyle(.white.opacity(0.8))
                         if quiet { suggestions }
-                        if !assistant.lastHeard.isEmpty { Text(assistant.lastHeard).foregroundStyle(.white.opacity(0.65)) }
-                        if !assistant.lastReply.isEmpty { Text(assistant.lastReply).font(.system(.title2, design: .serif)).foregroundStyle(.white) }
-                        if let source = assistant.lastSource { SourceCard(source: source) }
+                        // Not in the app switcher, where anyone could read it.
+                        if phase == .active {
+                            if !assistant.lastHeard.isEmpty { Text(assistant.lastHeard).foregroundStyle(.white.opacity(0.65)) }
+                            if !assistant.lastReply.isEmpty { Text(assistant.lastReply).font(.system(.title2, design: .serif)).foregroundStyle(.white) }
+                            if let source = assistant.lastSource { SourceCard(source: source) }
+                        }
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: space.size.height)
@@ -81,16 +94,7 @@ struct HomeView: View {
         .font(.system(.body, design: .serif)).foregroundStyle(.white.opacity(0.6))
     }
 
-    private func open(_ s: Screen) { Task { if await unlock() { screen = s } } }
-
-    private func unlock() async -> Bool {
-        #if DEBUG
-        if UserDefaults.standard.string(forKey: "scene") != nil { return true }
-        #endif
-        do { return try await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Open your private notes") } catch LAError.passcodeNotSet {
-            return true  // A phone with no passcode has nothing to check against.
-        } catch { return false }
-    }
+    private func open(_ s: Screen) { Task { if await unlock("Open your private notes") { screen = s } } }
 
     private var buttonTitle: String {
         if assistant.state == .speaking { return "Stop talking" }
@@ -175,17 +179,6 @@ struct VoiceLine: View {
 
 struct EnrolView: View {
     @Environment(Assistant.self) private var assistant
-    private let lines = [
-        "The kettle always boils faster when nobody is watching it.",
-        "I would like my coffee strong and my mornings quiet.",
-        "Seven green bicycles leaned against the harbour wall.",
-        "Please keep my plans, my numbers and my secrets to yourself.",
-        "The train to the coast leaves at a quarter past nine.",
-        "Rain is only a problem if you forgot your umbrella.",
-        "Three hundred and forty two steps lead up to the lighthouse.",
-        "From now on, this is the only voice you answer to.",
-    ]
-
     var body: some View {
         VStack(spacing: 16) {
             ScrollView {
@@ -198,7 +191,7 @@ struct EnrolView: View {
                         case .preparing(let what): ProgressView(what + "…").padding(.top, 60)
                         case .problem(let what): Text(what).foregroundStyle(Color.amber).padding(.top, 60)
                         default:
-                            Text(lines[min(assistant.enrolCount, lines.count - 1)]).font(.system(.title, design: .serif)).padding(.top, 60)
+                            Text(Assistant.enrolLines[min(assistant.enrolCount, Assistant.enrolLines.count - 1)]).font(.system(.title, design: .serif)).padding(.top, 60)
                             ProgressView(value: Double(assistant.enrolCount), total: Double(Assistant.enrolTarget)).accessibilityLabel("Sentences read")
                             Text(assistant.enrolProblem ?? "\(assistant.enrolCount) of \(Assistant.enrolTarget)").foregroundStyle(.white.opacity(0.75))
                         }
@@ -209,12 +202,25 @@ struct EnrolView: View {
                 .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollBounceBehavior(.basedOnSize)
+            if !assistant.isEnrolling {
+                Button("I have a backup to restore") { choosing = true }.font(.callout).frame(minHeight: 44)
+                if let restored { Text(restored).font(.callout) }
+            }
             BigButton(title: assistant.isEnrolling ? "Cancel" : "Begin", filled: !assistant.isEnrolling) {
-                if assistant.isEnrolling { await assistant.stop() } else { await assistant.beginEnrolment() }
+                if assistant.isEnrolling { await assistant.stop() } else {
+                    // With memories here already, not just anyone may become the owner.
+                    if FileManager.default.fileExists(atPath: Store.memoryFile.path), await !unlock("Teach Alden a voice") { return }
+                    await assistant.beginEnrolment()
+                }
             }
         }
         .foregroundStyle(.white).padding(24)
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
+            do { restored = "Restored \(try assistant.restore(from: result.get())) memories." } catch { restored = "That file isn't an Alden backup." }
+        }
     }
+    @State private var choosing = false
+    @State private var restored: String?
 }
 
 struct MemoryView: View {
@@ -231,7 +237,7 @@ struct MemoryView: View {
                     ForEach(coming) { r in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(r.text.isEmpty ? r.kind.rawValue.capitalized : r.text.prefix(1).uppercased() + r.text.dropFirst())
-                            Text(Clock.say(r.next(after: .now) ?? r.date) + (r.repeats == .daily ? ", every day" : r.repeats == .weekly ? ", every week" : "")).font(.caption).foregroundStyle(.secondary)
+                            Text(Clock.say(r.next(after: .now) ?? r.date) + (r.repeats.map { ", " + $0.name } ?? "")).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     .onDelete { rows in rows.map { coming[$0].id }.forEach(assistant.cancelReminder) }
@@ -273,7 +279,7 @@ struct MemoryView: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
         }
-        .confirmationDialog(Backup.folderName == nil ? "Erase every memory? This can't be undone." : "Erase every memory, and the daily backup? This can't be undone.", isPresented: $confirming, titleVisibility: .visible) {
+        .confirmationDialog(Backup.folderName == nil ? "Erase every memory? Reminders stay. This can't be undone." : "Erase every memory, and the daily backup? Reminders stay. This can't be undone.", isPresented: $confirming, titleVisibility: .visible) {
             Button("Erase everything", role: .destructive) { assistant.forgetEverything() }
         }
         .onAppear { assistant.openMemory() }
@@ -317,13 +323,18 @@ struct SettingsView: View {
             } header: { Text("Voice") } footer: { Text("Say “\(Core.Character.name), stop” or ask something else while it's talking. Turn this off if it ever interrupts itself.") }
             Section {
                 Text("Hold the Action button, once you've set it to Wake Alden in the iPhone's Settings.")
-                Text("Say “Hey Siri, wake Alden”, or “Hey Siri, take a note with Alden”.")
+                Text("Say “Hey Siri, wake Alden”, “Hey Siri, take a note with Alden” or “Hey Siri, ask Alden”.")
                 Text("In Shortcuts, add an automation that runs Wake Alden, such as when you start charging or leave home.")
             } header: { Text("Ways to wake me") } footer: { Text("iOS stops every app after a restart, or when you swipe it away. These bring it back.") }
+            Section {
+                Text("1. In Shortcuts, tap + and search for ChatGPT.\n2. Choose its voice action.\n3. Name the shortcut “\(Reach.shortcut)”.")
+                Button("Try it") { Task { if let action = await assistant.reach.handOver().action { await action() } } }
+            } header: { Text("ChatGPT's voice") } footer: { Text("Then say “\(Core.Character.name), talk to ChatGPT”. That conversation belongs to ChatGPT: it can't see your memories, and I can't hear while it has the microphone.") }
             Section {
                 if let name = folder {
                     LabeledContent("Saved daily in", value: name)
                     LabeledContent("Last saved", value: Backup.last?.formatted(.relative(presentation: .named)) ?? "Not yet")
+                    if Backup.isLate { Text("The last backup didn't work. Choose the folder again.").foregroundStyle(Color.amber) }
                     Button("Stop daily backups", role: .destructive) { Backup.forget(); folder = nil }
                 } else {
                     Button("Back up daily to a folder") { picking = .folder; choosing = true }
@@ -331,7 +342,7 @@ struct SettingsView: View {
                 ShareLink("Back up memories", item: Store.memoryFile).disabled(!FileManager.default.fileExists(atPath: Store.memoryFile.path))
                 Button("Restore a backup") { picking = .file; choosing = true }
                 if let restored { Text(restored).foregroundStyle(.secondary) }
-            } header: { Text("Backup") } footer: { Text("Deleting the app deletes its memories, but not a backup in a folder you chose. Anyone with the backup file can read it.") }
+            } header: { Text("Backup") } footer: { Text("Deleting the app deletes its memories, but not a backup in a folder you chose. Reminders aren't included. Anyone with the backup file can read it.") }
             Section {
                 Toggle("Learn from what I say", isOn: $a.learns)
             } footer: { Text("Saves your own sentences as text. Other people's words and all sound are thrown away.") }

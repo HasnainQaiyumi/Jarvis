@@ -7,7 +7,9 @@ enum Backup {
     private static var defaults: UserDefaults { .standard }
     static let fileName = "Alden memories.jsonl"
     static var last: Date? { defaults.object(forKey: "backupDate") as? Date }
-    static var folderName: String? { folder()?.lastPathComponent }
+    static var folderName: String? { defaults.data(forKey: "backupFolder") == nil ? nil : folder()?.lastPathComponent ?? "a folder I can't find" }
+    /// The last attempt failed, or it's been too long.
+    static var isLate: Bool { folderName != nil && (defaults.bool(forKey: "backupFailed") || (last ?? .now) < .now - 3 * 86_400) }
 
     private static func folder() -> URL? {
         guard let mark = defaults.data(forKey: "backupFolder") else { return nil }
@@ -22,6 +24,12 @@ enum Backup {
         defaults.set(try url.bookmarkData(), forKey: "backupFolder")
     }
 
+    /// A backup, unless it's far too big to be one.
+    static func read(_ file: URL) throws -> Data {
+        if let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 50_000_000 { throw CocoaError(.fileReadTooLarge) }
+        return try Data(contentsOf: file)
+    }
+
     /// Any backup already in the folder is handed back first, so a fresh install can't overwrite it.
     static func choose(_ url: URL) throws -> Data? {
         try remember(url)
@@ -31,7 +39,7 @@ enum Backup {
         let file = url.appending(path: fileName)
         var found: Data?, problem: NSError?, failure: Error?
         NSFileCoordinator().coordinate(readingItemAt: file, error: &problem) { at in
-            do { found = try Data(contentsOf: at) } catch CocoaError.fileReadNoSuchFile { found = nil } catch { failure = error }
+            do { found = try read(at) } catch CocoaError.fileReadNoSuchFile { found = nil } catch { failure = error }
         }
         // There but unreadable, such as not yet downloaded from iCloud: better to stop than replace it.
         if let failure = failure ?? problem { forget(); throw failure }
@@ -49,6 +57,7 @@ enum Backup {
             NSFileCoordinator().coordinate(writingItemAt: folder.appending(path: fileName), options: .forReplacing, error: &problem) { at in
                 saved = (try? Data(contentsOf: from).write(to: at, options: .atomic)) != nil
             }
+            UserDefaults.standard.set(!saved, forKey: "backupFailed")
             if saved { UserDefaults.standard.set(Date.now, forKey: "backupDate") }
             Store.log(saved ? "backed up" : "backup failed")
         }

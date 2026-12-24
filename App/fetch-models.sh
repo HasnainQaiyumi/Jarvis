@@ -5,7 +5,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 base=https://github.com/k2-fsa/sherpa-onnx/releases/download
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-curl -fsSL --retry 3 "$base/tts-models/kokoro-multi-lang-v1_0.tar.bz2" | tar xj -C "$work"
+curl -fsSL --retry 3 -o "$work/voice.tar.bz2" "$base/tts-models/kokoro-multi-lang-v1_0.tar.bz2"
+# The whole archive is checked before it's opened, which covers the pronunciation files too.
+echo "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4  $work/voice.tar.bz2" | shasum -a 256 -c
+tar xjf "$work/voice.tar.bz2" -C "$work"; rm "$work/voice.tar.bz2"
 curl -fsSL --retry 3 -o "$work/speaker.onnx" "$base/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
 k="$work/kokoro-multi-lang-v1_0"
 shasum -a 256 -c <<SUMS

@@ -88,6 +88,8 @@ final class Voice {
         let spoken = Spoken.text(text), synth = synth
         guard isReady else { return await sayWithBackup(spoken) }
         let sentences = Spoken.sentences(spoken)
+        // Kept running between sentences, so the room's echo isn't chopped off each time.
+        defer { player.stop(); engine.pause() }
         guard var next = sentences.first.map({ s in Task { await synth.speak(s, as: voice) } }) else { return }
         for i in sentences.indices {
             let samples = await next.value
@@ -96,6 +98,7 @@ final class Voice {
             if samples.isEmpty { await sayWithBackup(sentences[i]) } else { await play(samples) }
             guard !stopped else { return }
         }
+        if !silent { try? await Task.sleep(for: .milliseconds(200)) }
     }
 
     func stop() {
@@ -110,8 +113,10 @@ final class Voice {
             let channel = buffer.floatChannelData?[0]
         else { return }
         buffer.frameLength = buffer.frameCapacity
-        // Bring every sentence to the same level, leaving room for the tone controls.
-        let gain = 0.6 / max(0.05, samples.reduce(0) { max($0, abs($1)) })
+        // Bring every sentence to the same loudness, not the same loudest moment, leaving room for the tone controls.
+        let voiced = samples.filter { abs($0) > 0.01 }, peak = samples.reduce(0) { max($0, abs($1)) }
+        let rms = (voiced.reduce(0) { $0 + $1 * $1 } / Float(max(1, voiced.count))).squareRoot()
+        let gain = min(0.12 / max(0.01, rms), 0.65 / max(0.05, peak))
         for (i, s) in samples.enumerated() { channel[i] = s * gain }
         if !engine.isRunning {
             do { try engine.start() } catch {
@@ -125,8 +130,6 @@ final class Voice {
         // Timed rather than waiting on a callback, which iOS can drop if the audio route changes.
         let end = ContinuousClock.now + .seconds(Double(samples.count) / 24_000 + 0.12)
         while ContinuousClock.now < end, !stopped { try? await Task.sleep(for: .milliseconds(50)) }
-        player.stop()
-        engine.pause()
     }
 
     private func sayWithBackup(_ text: String) async {

@@ -83,6 +83,9 @@ struct Brain {
                 continue  // try again with fewer memories
             } catch LanguageModelSession.GenerationError.guardrailViolation {
                 return said ?? "That one I'm not able to help with offline."
+            } catch LanguageModelSession.GenerationError.rateLimited {
+                // Only happens with the app in the background.
+                return said ?? "iOS won't let me think any more with the screen off. Open me and ask again."
             } catch {
                 Store.log("brain error: \(error.localizedDescription)")
                 return said ?? "I lost my train of thought. Would you ask me again?"

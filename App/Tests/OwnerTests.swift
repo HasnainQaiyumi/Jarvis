@@ -40,7 +40,7 @@ import XCTest
     func freshOwner() async {
         app.voice.silent = true; app.useMicrophone = false
         app.openMemory(); app.forgetEverything(); Keychain.set("")
-        app.reminders.deliver = { _ in true }
+        app.reminders.deliver = { _ in .rings }; app.reminders.silence = { false }
         try? app.reminders.cancel(Set(app.reminders.list.all.map(\.id)))
         app.strictness = 0; app.learns = true; app.allowOnline = true
         await app.beginEnrolment()
@@ -116,6 +116,12 @@ import XCTest
         for who in Self.strangers { await say("Alden, cancel all of my reminders please.", who); await say("Alden, call my sister Sara for me now.", who) }
         XCTAssertEqual(app.comingReminders().count, 4)
         await say("Alden, cancel the reminder about the plumber."); XCTAssertEqual(app.lastReply, "Cancelled: call the plumber."); XCTAssertEqual(app.comingReminders().count, 3)
+
+        // Turning off a daily alarm asks first, and stopping one that rings leaves it set.
+        await say("Alden, wake me up at seven every day."); XCTAssertTrue(app.lastReply.hasPrefix("Alarm set for"), app.lastReply)
+        await say("Alden, cancel the 7 a.m. alarm."); XCTAssertTrue(app.lastReply.contains("repeats every day"), app.lastReply)
+        app.reminders.silence = { true }; await say("Alden, stop the alarm."); XCTAssertEqual(app.lastReply, "Stopped."); app.reminders.silence = { false }
+        XCTAssertTrue(app.comingReminders().contains { $0.repeats == .daily })
 
         // Two that come due together are both said aloud, once the talking has stopped.
         let due = Date.now.addingTimeInterval(4)
