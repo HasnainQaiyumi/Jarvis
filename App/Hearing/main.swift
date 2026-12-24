@@ -19,7 +19,7 @@ import Speech
             }
         }
     }
-    guard SpeechTranscriber.isAvailable else { return }
+    print("OLDER RECOGNISER locales=\(await DictationTranscriber.supportedLocales.count)")
     let synth = Synth(), ears = Ears()
     guard await synth.prepare() else { return print("no voices") }
     let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!

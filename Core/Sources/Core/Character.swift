@@ -3,16 +3,16 @@ import Foundation
 /// Who the assistant is. An original character: change the name here and it changes everywhere.
 public enum Character {
     public static let name = "Alden"
-    /// Ways speech recognition tends to hear the name.
-    public static let heardAs: Set<String> = [
-        "alden", "aldan", "aldon", "aldin", "auldin", "alton", "auden", "olden", "holden", "elden", "eldon", "haldin", "aldens",
-    ]
+    /// Spellings of the name itself.
+    public static let heardAs: Set<String> = ["alden", "aldan", "aldon", "aldin", "auldin", "auldon"]
     /// Two-word mishearings, common in noise. Trusted only in front of something that sounds like a request.
     static let heardAsPair: Set<String> = [
         "all then", "all them", "all done", "all in", "all dan", "all den", "old in", "old den", "old then", "hold an", "hold in", "or then", "or the",
     ]
-    /// Odd ones that are also ordinary words, trusted only the same way.
-    static let heardAsLoosely: Set<String> = ["odin", "open", "auto", "also", "older", "golden", "warden", "alder", "alvin"]
+    /// Other names and ordinary words it can be heard as, trusted only the same way.
+    static let heardAsLoosely: Set<String> = [
+        "alton", "auden", "olden", "holden", "elden", "eldon", "haldin", "aldens", "odin", "open", "auto", "older", "golden", "warden", "alder", "alvin",
+    ]
 
     /// Given to the speech recogniser so it expects these.
     public static let expectedPhrases = [name, "Hey \(name)", "take a note", "end note", "\(name), end note", "\(name), take a note"]

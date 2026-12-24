@@ -49,10 +49,8 @@ actor Synth {
 /// Speaks aloud. If the voice model can't load, falls back to an iOS British voice.
 @MainActor
 final class Voice {
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
-    private let eq = AVAudioUnitEQ(numberOfBands: 4)
-    private let room = AVAudioUnitReverb()
+    private var engine = AVAudioEngine()
+    private var player = AVAudioPlayerNode()
     private let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
     private let synth = Synth()
     private let backup = AVSpeechSynthesizer()
@@ -61,7 +59,12 @@ final class Voice {
     /// Tests prepare the speech but don't play it.
     var silent = false
 
-    init() {
+    init() { rebuild() }
+
+    /// iOS occasionally resets all audio, after which the old engine never works again.
+    func rebuild() {
+        engine = AVAudioEngine(); player = AVAudioPlayerNode()
+        let eq = AVAudioUnitEQ(numberOfBands: 4), room = AVAudioUnitReverb()
         let bands: [(AVAudioUnitEQFilterType, Float, Float)] = [(.highPass, 65, 0), (.parametric, 140, 3), (.parametric, 380, -2), (.parametric, 3_400, 2.2)]
         for (band, (type, hz, gain)) in zip(eq.bands, bands) {
             band.filterType = type; band.frequency = hz; band.gain = gain; band.bandwidth = 1; band.bypass = false
@@ -110,9 +113,12 @@ final class Voice {
         // Bring every sentence to the same level, leaving room for the tone controls.
         let gain = 0.6 / max(0.05, samples.reduce(0) { max($0, abs($1)) })
         for (i, s) in samples.enumerated() { channel[i] = s * gain }
-        do { if !engine.isRunning { try engine.start() } } catch {
-            Store.log("voice engine: \(error.localizedDescription)")
-            return
+        if !engine.isRunning {
+            do { try engine.start() } catch {
+                Store.log("voice engine: \(error.localizedDescription)")
+                rebuild()
+                do { try engine.start() } catch { return }
+            }
         }
         player.play()
         player.scheduleBuffer(buffer, completionHandler: nil)

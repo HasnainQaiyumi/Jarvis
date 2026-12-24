@@ -261,7 +261,8 @@ struct SeededRandom {
     /// "Okay" at the start of a new request must never confirm erasing something.
     @Test func onlyAClearYesConfirms() {
         for s in ["Okay, what's the weather", "Yes I was at the shop", "Sure is cold today", "ok so anyway"] { #expect(yesOrNo(s) == nil, "\(s)") }
-        for s in ["Yes, go ahead.", "Yes please", "okay", "Go ahead", "Yes, forget them all"] { #expect(yesOrNo(s) == true, "\(s)") }
+        for s in ["Yes, go ahead.", "Yes please", "okay", "Go ahead"] { #expect(yesOrNo(s) == true, "\(s)") }
+        #expect(yesOrNo("Yes, forget them all", forgetting: true) == true)
     }
     @Test func backupRestoresWithoutDoubles() throws {
         let dir = FileManager.default.temporaryDirectory, a = dir.appending(path: "\(UUID())"), b = dir.appending(path: "\(UUID())")
@@ -280,5 +281,75 @@ struct SeededRandom {
         let so: [Float] = [3, -0.35, 1.3]
         #expect(g.score(so) > 0.48 && g.score(so) < 0.54)
         #expect(g.isOwner(so, seconds: 1)); #expect(!g.isOwner(so, seconds: 2)); #expect(!g.isOwner(so, seconds: 5))
+    }
+}
+
+/// Each of these was a real fault found in review.
+@Suite struct ReviewTests {
+    typealias S = Listener.Step
+    func plan(_ s: String, talking: Bool = false, note: Bool = false) -> [S] { Listener.plan(s, inConversation: talking, takingNote: note) }
+
+    @Test func severalSentencesAtOnce() {
+        #expect(plan("He can come at 9 a.m. on Friday, but only before eleven. End note.", note: true) == [.line("He can come at 9 a.m. on Friday, but only before eleven."), .endNote])
+        #expect(plan("only before eleven end note", note: true) == [.line("only before eleven"), .endNote])
+        #expect(plan("I must add an end note.", note: true) == [.line("I must add an end note.")])
+        #expect(plan("Alden, take a note. The plumber quoted £485.") == [.request("take a note", named: true), .line("The plumber quoted £485.")])
+        #expect(plan("I'm home. Alden, what's the time?") == [.line("I'm home."), .request("what's the time?", named: true)])
+        #expect(plan("Alden. What's the time?") == [.request("What's the time?", named: true)])
+        #expect(plan("Alden, remember the code is 4471. It's for the boiler.") == [.request("remember the code is 4471. It's for the boiler.", named: true)])
+        #expect(plan("Alden, what's the weather in Paris? I've been feeling ill.") == [.request("what's the weather in Paris?", named: true), .line("I've been feeling ill.")])
+        #expect(plan("Alden.") == [.request("", named: true)]); #expect(plan("") == [])
+        #expect(plan("And the day after?", talking: true) == [.request("And the day after?", named: false)])
+        #expect(Listener.sentences("It costs 5.5 pounds. Dr. Khan agreed! 9 people came") == ["It costs 5.5 pounds.", "Dr. Khan agreed!", "9 people came"])
+    }
+    @Test func dictationIsNeverTakenForACommand() {
+        for s in ["Also ask the plumber about the leak.", "Also, take the old tiles to the tip.", "Holden will bring the ladder on Friday.", "Alden is a nice name for a boy.", "Open the windows first."] {
+            #expect(plan(s, note: true) == [.line(s)], "\(s)")
+        }
+        #expect(plan("Alden, what's the time?", note: true) == [.request("what's the time?", named: true)])
+        #expect(plan("Alden, end note.", note: true) == [.endNote])
+        #expect(plan("Holden will bring the ladder on Friday.") == [.line("Holden will bring the ladder on Friday.")])
+    }
+    @Test func nothingGoesOnlineByAccident() {
+        #expect(yesOrNo("Forget it") == false); #expect(yesOrNo("Forget it", forgetting: true) == true)
+        #expect(yesOrNo("Yes. Go ahead.") == true)
+        #expect(Router.route("What did the plumber say about the price of tiles?") == .think("What did the plumber say about the price of tiles?"))
+        #expect(Router.namesTheInternet("Ask Claude about tides")); #expect(!Router.namesTheInternet("Sara's latest scan showed a lump"))
+    }
+    @Test func forgettingIsPrecise() throws {
+        let m = try Memory(file: FileManager.default.temporaryDirectory.appending(path: "\(UUID())"))
+        for t in ["The dentist appointment is tomorrow at 3", "Sara lands at noon tomorrow", "The boiler man comes tomorrow"] { try m.add(Note(kind: .fact, text: t)) }
+        #expect(m.about("the dentist appointment tomorrow").map(\.text) == ["The dentist appointment is tomorrow at 3"])
+        #expect(m.about("the dentist visit").count == 1); #expect(m.about("elephants").isEmpty)
+    }
+    @Test func todayCanMeanWhenItHappens() throws {
+        let m = try Memory(file: FileManager.default.temporaryDirectory.appending(path: "\(UUID())"))
+        try m.add(Note(kind: .fact, text: "My dentist appointment is on Thursday at 3", date: .now.addingTimeInterval(-3 * 86_400)))
+        #expect(m.recall("What time is my dentist appointment today?").count == 1)
+    }
+    @Test func moneyNeverCrashesOrGuesses() {
+        #expect(MoneyQuestion.answer("10,000,000,000 times 10,000,000,000")?.contains("more than") == true)
+        #expect(Money.say(.infinity).contains("more than")); #expect(Money.say(.nan).contains("more than"))
+        _ = MoneyQuestion.answer("99999999999999999999 million plus 1")
+        #expect(MoneyQuestion.answer("Mortgage on a 500,000 house with 20% down at 5% over 30 years")?.contains("Borrowing 400,000, the payment is 2,147.29") == true)
+        #expect(MoneyQuestion.answer("Payment on a loan of 300,000 at 5 1/2% over 30 years")?.contains("1,703.37") == true)
+        #expect(MoneyQuestion.answer("I have 10,000 in savings and save 500 a month at 4% for 5 years")?.contains("45,") == true)
+        for q in ["Invest 50 a week for 10 years at 5%", "How much can I borrow if I pay 1,500 a month over 30 years at 5%", "20% of 500 plus 10% of 300", "Split 240 between 4 with a 10% tip", "Save 5,000 a year for 10 years"] {
+            #expect(MoneyQuestion.answer(q) == nil, "\(q)")
+        }
+        #expect(MoneyQuestion.answer("1 divided by 300") == "That's about 0.0033."); #expect(MoneyQuestion.answer("1 divided by 2") == "That's 0.5.")
+        #expect(MoneyQuestion.answer("100 divided by 8") == "That's 12.50."); #expect(Money.full(1.0 / 3) == "0.33333333"); #expect(Money.full(1200) == "1200")
+    }
+    @Test func yearsOfMemoriesStayQuick() throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "\(UUID())")
+        var data = Data()
+        for i in 0..<20_000 { data.append(try JSONEncoder().encode(Note(kind: .heard, text: i % 100 == 0 ? "I saw my cousin Bilal about job \(i)" : "We talked for a while about the garden and the number \(i)"))); data.append(10) }
+        try data.write(to: file)
+        var m: Memory!
+        func timed(_ what: String, _ f: () throws -> Void) rethrows -> Duration { let t = try ContinuousClock().measure(f); print("TIME \(what) \(t)"); return t }
+        _ = try timed("load") { m = try Memory(file: file) }
+        #expect(m.people().first?.mentions == 200)
+        #expect(timed("people") { _ = m.people() } < .milliseconds(20))
+        _ = timed("recall") { _ = m.recall("what did Bilal say about the garden") }
     }
 }

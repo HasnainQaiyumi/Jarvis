@@ -6,6 +6,10 @@ import Speech
 struct Heard: Sendable {
     let text: String
     let samples: [Float]
+    /// When the sentence began, by the clock.
+    var began = Date.now
+    /// Not speech: the note button, queued behind anything already said.
+    var isNoteButton = false
 }
 
 /// Receives microphone buffers on the audio thread, keeps the last 30 seconds in memory, and feeds
@@ -27,7 +31,9 @@ final class MicTap: @unchecked Sendable {
     private var lastSound = -100.0
     /// The room's own noise level, learned as it goes.
     private var room: Float = 0.002
-    private var waiting: [(AVAudioPCMBuffer, [Float])] = []
+    private var waiting: [(buffer: AVAudioPCMBuffer, samples: [Float], at: Date)] = []
+    /// Clock times for positions in the sound passed on, since quiet stretches are left out of it.
+    private var marks: [(end: Int, at: Date)] = []
 
     init?(input: AVAudioFormat, recogniser: AVAudioFormat, output: AsyncStream<AnalyzerInput>.Continuation) {
         guard let a = AVAudioConverter(from: input, to: recogniser),
@@ -49,26 +55,31 @@ final class MicTap: @unchecked Sendable {
         room = level < room ? room * 0.7 + level * 0.3 : min(room * 1.003, 0.01)
         if level > max(0.003, room * 2.5) { lastSound = clock }
 
-        waiting.append((forRecogniser, new))
+        waiting.append((forRecogniser, new, .now))
         guard clock - lastSound < 1.5 else {
             // Quiet: hold only the last half second, so the start of the next word isn't cut off.
-            while waiting.reduce(0, { $0 + $1.1.count }) > 8_000 { waiting.removeFirst() }
+            while waiting.reduce(0, { $0 + $1.samples.count }) > 8_000 { waiting.removeFirst() }
             return
         }
-        for (buffer, samples) in waiting {
+        for (buffer, samples, at) in waiting {
             ring.append(contentsOf: samples)
+            marks.append((dropped + ring.count, at))
             output.yield(AnalyzerInput(buffer: buffer))
         }
         waiting = []
-        if ring.count > 16_000 * 40 { let cut = ring.count - 16_000 * 30; ring.removeFirst(cut); dropped += cut }
+        if ring.count > 16_000 * 40 { let cut = ring.count - 16_000 * 30; ring.removeFirst(cut); dropped += cut; marks.removeAll { $0.end <= dropped } }
     }
 
-    func setMuted(_ on: Bool) { lock.withLock { muted = on; if on { level = 0; waiting = [] } } }
+    func setMuted(_ on: Bool) { lock.withLock { muted = on; if on { level = 0; waiting = []; lastSound = -100 } } }
     var loudness: Float { lock.withLock { level } }
     var quietFor: TimeInterval { lock.withLock { clock - lastSound } }
 
     /// Seconds passed on to the recogniser, for tests.
     var heard: Double { lock.withLock { Double(dropped + ring.count) / 16_000 } }
+
+    func time(at second: Double) -> Date {
+        lock.withLock { marks.first { Double($0.end) >= second * 16_000 }?.at ?? .now }
+    }
 
     func samples(from start: Double, to end: Double) -> [Float] {
         lock.withLock {
@@ -107,23 +118,26 @@ final class Ears {
         }
     }
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private var analyzer: SpeechAnalyzer?
     private var tasks: [Task<Void, Never>] = []
     private(set) var tap: MicTap?
+    /// The recogniser has part of a sentence, and whether it has been asked to finish it.
     private var pending = false
+    private var asked = false
     private var usesMicrophone = true
+    private var out: AsyncStream<Heard>.Continuation?
+    /// False once the recogniser has stopped, even if the microphone is still on.
+    private var alive = false
+    private var heardAtLastResult = 0.0
 
     /// With `microphone` off, sound comes from `hear(_:)` instead, so tests can play a voice in.
     func start(names: [String], microphone: Bool = true) async throws -> AsyncStream<Heard> {
         await stop()
         usesMicrophone = microphone
         if microphone { guard await AVAudioApplication.requestRecordPermission() else { throw Problem.noMicrophone } }
-        var chosen = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-GB"))
-        if chosen == nil { chosen = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
-        guard let locale = chosen else { throw Problem.noLanguage }
-
-        let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+        let recogniser = try await Self.recogniser()
+        let transcriber = recogniser.module
         if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
             try await request.downloadAndInstall()
         }
@@ -140,6 +154,8 @@ final class Ears {
             try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
             try session.setActive(true)
             #endif
+            // A fresh engine each time: an old one can hold on to a microphone setup that no longer exists.
+            engine = AVAudioEngine()
             mic = engine.inputNode.outputFormat(forBus: 0)
         }
         guard mic.sampleRate > 0, let tap = MicTap(input: mic, recogniser: format, output: feed) else { throw Problem.audio }
@@ -158,42 +174,81 @@ final class Ears {
         }
 
         let (heard, out) = AsyncStream.makeStream(of: Heard.self)
+        self.out = out; alive = true; heardAtLastResult = 0
+        let take: @MainActor (AttributedString, CMTimeRange, Bool) -> Void = { [weak self] text, range, isFinal in
+            guard let self, self.tap === tap else { return }
+            self.heardAtLastResult = tap.heard
+            self.pending = !isFinal
+            self.asked = false
+            guard isFinal else { return }
+            let text = String(text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            let start = range.start.seconds, end = range.end.seconds
+            out.yield(Heard(text: text, samples: tap.samples(from: start - 0.25, to: end + 0.25), began: tap.time(at: start)))
+        }
         tasks.append(Task { [weak self] in
             do {
-                for try await result in transcriber.results {
-                    guard result.isFinal else { self?.pending = true; continue }
-                    self?.pending = false
-                    let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { continue }
-                    let range = result.range
-                    out.yield(Heard(text: text, samples: tap.samples(from: range.start.seconds - 0.25, to: range.end.seconds + 0.25)))
+                switch recogniser {
+                case .new(let t): for try await r in t.results { take(r.text, r.range, r.isFinal) }
+                case .old(let t): for try await r in t.results { take(r.text, r.range, r.isFinal) }
                 }
             } catch { Store.log("recogniser stopped: \(error.localizedDescription)") }
+            if let self, self.tap === tap { self.alive = false }
             out.finish()
         })
         // The recogniser likes to wait for more. After a short silence, ask it to finish the sentence.
         tasks.append(Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(200))
-                guard let self, self.pending, tap.quietFor > 0.8 else { continue }
-                self.pending = false
+                guard let self, self.pending, !self.asked, tap.quietFor > 0.8 else { continue }
+                self.asked = true
                 try? await analyzer.finalize(through: nil)
             }
         })
         return heard
     }
 
+    /// Apple's newest recogniser, or the older dictation one where that isn't available.
+    private enum Recogniser {
+        case new(SpeechTranscriber), old(DictationTranscriber)
+        var module: any SpeechModule { switch self { case .new(let t): t; case .old(let t): t } }
+    }
+    private static func recogniser() async throws -> Recogniser {
+        for name in ["en-GB", "en-US"] where SpeechTranscriber.isAvailable {
+            if let l = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: name)) { return .new(.init(locale: l, preset: .progressiveTranscription)) }
+        }
+        for name in ["en-GB", "en-US"] {
+            if let l = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: name)) { return .old(.init(locale: l, preset: .progressiveLongDictation)) }
+        }
+        throw Problem.noLanguage
+    }
+
+    /// Queues the note button behind everything already said, so the last sentence isn't lost.
+    func pressNoteButton() async -> Bool {
+        guard isRunning, let analyzer, let out else { return false }
+        try? await Task.sleep(for: .milliseconds(400))
+        try? await analyzer.finalize(through: nil)
+        let limit = Date.now.addingTimeInterval(1.5)
+        while pending, Date.now < limit { try? await Task.sleep(for: .milliseconds(50)) }
+        out.yield(Heard(text: "", samples: [], isNoteButton: true))
+        return true
+    }
+
+    /// Two minutes of sound passed on without a single word back. Could be traffic, or a stuck recogniser.
+    var seemsStuck: Bool { (tap?.heard ?? 0) - heardAtLastResult > 120 }
+
     func stop() async {
         tasks.forEach { $0.cancel() }
         tasks = []
         if tap != nil, usesMicrophone { engine.inputNode.removeTap(onBus: 0) }
         if usesMicrophone { engine.stop() }
-        tap = nil; pending = false
+        tap = nil; pending = false; asked = false; alive = false
+        out?.finish(); out = nil
         await analyzer?.cancelAndFinishNow()
         analyzer = nil
     }
 
-    var isRunning: Bool { usesMicrophone ? engine.isRunning : tap != nil }
+    var isRunning: Bool { alive && (usesMicrophone ? engine.isRunning : tap != nil) }
 
     /// Outside the main actor on purpose: the block runs on the audio thread.
     nonisolated private static func install(_ tap: MicTap, on node: AVAudioInputNode, format: AVAudioFormat) {

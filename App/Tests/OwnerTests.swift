@@ -23,8 +23,8 @@ import XCTest
     }
     /// As if the recogniser had written it down perfectly.
     func say(_ text: String, _ who: Int = owner) async {
-        let s = await sound(text, who)
-        await app.handle(Heard(text: text, samples: (0..<(s.count * 2 / 3)).map { s[$0 * 3 / 2] }))
+        let began = Date.now, s = await sound(text, who)
+        await app.handle(Heard(text: text, samples: (0..<(s.count * 2 / 3)).map { s[$0 * 3 / 2] }, began: began))
     }
     func freshOwner() async {
         app.voice.silent = true; app.useMicrophone = false
@@ -62,6 +62,11 @@ import XCTest
         await say("Alden, what's the time?"); XCTAssertNotNil(app.noteLength)
         await say("The tile shop wants a deposit of two hundred."); XCTAssertEqual(app.noteLength, 4)
         await say("End note."); XCTAssertNil(app.noteLength); XCTAssertEqual(app.lastReply, "Saved, word for word.")
+        // Everything in one breath, and by button.
+        await say("Alden, take a note. The gardener comes on Mondays. End note."); XCTAssertNil(app.noteLength)
+        XCTAssertEqual(app.dictated().first?.text, "The gardener comes on Mondays.")
+        app.forget(Set(app.dictated().first?.ids ?? []))
+        await app.pressNote(); XCTAssertEqual(app.noteLength, 0); await app.pressNote(); XCTAssertNil(app.noteLength)
         await say("Alden, read my last note.")
         XCTAssertEqual(app.lastReply, "Right, so I finally got hold of the plumber. He said it will be four hundred and eighty five pounds. He can come on the ninth of January, but only before eleven. The tile shop wants a deposit of two hundred.")
         await say("Alden, what did the plumber quote me?"); print("REPLY plumber: \(app.lastReply)")
@@ -102,6 +107,9 @@ import XCTest
         await say("Alden, explain how tides form in detail."); XCTAssertEqual(FakeClaude.sent.count, count); XCTAssertTrue(app.lastReply.contains("go ahead"))
         await say("No, leave it."); XCTAssertEqual(FakeClaude.sent.count, count)
         await say("Alden, explain how tides form in detail."); await say("Yes, go ahead."); XCTAssertEqual(FakeClaude.sent.count, count + 1)
+        // Said without the name, just after an answer: checks before anything leaves the phone.
+        await say("What's the latest news about the harbour?"); XCTAssertEqual(FakeClaude.sent.count, count + 1); XCTAssertTrue(app.lastReply.contains("go ahead"), app.lastReply)
+        await say("Forget it."); XCTAssertEqual(FakeClaude.sent.count, count + 1)
         app.allowOnline = false
         await say("Alden, what's the weather in Paris?"); XCTAssertEqual(FakeClaude.sent.count, count + 1)
         app.think = { await Brain().think($0, memories: $1, recent: $2) }; Keychain.set("")

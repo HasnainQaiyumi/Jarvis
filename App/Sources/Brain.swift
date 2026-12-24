@@ -39,10 +39,10 @@ struct SumTool: Tool {
     @Generable struct Arguments { let a: Double; let operation: Operation; let b: Double }
     func call(arguments x: Arguments) async throws -> String {
         switch x.operation {
-        case .add: Money.say(x.a + x.b)
-        case .subtract: Money.say(x.a - x.b)
-        case .multiply: Money.say(x.a * x.b)
-        case .divide: x.b == 0 ? "Cannot divide by zero" : Money.say(x.a / x.b)
+        case .add: Money.full(x.a + x.b)
+        case .subtract: Money.full(x.a - x.b)
+        case .multiply: Money.full(x.a * x.b)
+        case .divide: x.b == 0 ? "Cannot divide by zero" : Money.full(x.a / x.b)
         }
     }
 }

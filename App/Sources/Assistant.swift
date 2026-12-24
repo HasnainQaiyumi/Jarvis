@@ -47,7 +47,12 @@ final class Assistant {
     @ObservationIgnored private var memory: Memory?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
-    @ObservationIgnored private var followUpUntil = Date.distantPast
+    /// Speech that began in this stretch needs no name. Timed from when it was said, not when it was dealt with.
+    @ObservationIgnored private var followUp = Date.distantPast...Date.distantPast
+    @ObservationIgnored private var pressing = false
+    @ObservationIgnored private var lastStart = Date.distantPast
+    @ObservationIgnored private var quickFailures = 0
+    @ObservationIgnored private var lastUnstick = Date.distantPast
     @ObservationIgnored private var question: Question?
     @ObservationIgnored private var questionUntil = Date.distantPast
     @ObservationIgnored private var enrolSamples: [[Float]]?
@@ -74,6 +79,8 @@ final class Assistant {
         if !isEnrolling { defaults.set(true, forKey: "on") }
         guard !starting, state == .off || !ears.isRunning else { return }
         starting = true; defer { starting = false }
+        lastStart = .now; pressing = false
+        loop?.cancel()
         do {
             if memory == nil { memory = try Memory(file: Store.memoryFile) }
             state = .preparing("Waking up")
@@ -93,7 +100,8 @@ final class Assistant {
                 self?.streamEnded()
             }
             startHeartbeat()
-            if useMicrophone { await Watchdog.askPermission(); Watchdog.alive() }
+            // Not waited for: a restart must not be held up by a question on the screen.
+            if useMicrophone { Task { await Watchdog.askPermission(); if self.wanted { Watchdog.alive() } } }
         } catch {
             Store.log("start failed: \(error.localizedDescription)")
             state = .problem(error.localizedDescription)
@@ -101,6 +109,12 @@ final class Assistant {
     }
 
     func stop() async {
+        if noteSession != nil, ears.isRunning {
+            // Let the last sentence of an open note arrive first.
+            await pressNote()
+            let limit = Date.now.addingTimeInterval(2)
+            while noteSession != nil, Date.now < limit { try? await Task.sleep(for: .milliseconds(50)) }
+        }
         wanted = false
         defaults.set(false, forKey: "on")
         Watchdog.stop()
@@ -116,9 +130,11 @@ final class Assistant {
 
     func hush() { voice.stop() }
 
-    /// The note button: the same as saying it.
-    func toggleNote() async {
-        if noteSession == nil { await speak(beginNote()) } else { await finishNote() }
+    /// The note button: the same as saying it, and dealt with in the same order as speech.
+    func pressNote() async {
+        guard !pressing else { return }
+        pressing = true
+        if await !ears.pressNoteButton() { await handle(Heard(text: "", samples: [], isNoteButton: true)) }
     }
     private func beginNote() -> String {
         noteSession = UUID(); noteLength = 0
@@ -158,6 +174,7 @@ final class Assistant {
             try Store.save(new)
             gate = new
             enrolSamples = nil
+            defaults.set(true, forKey: "on")
             await speak("Good. I know your voice now, and I'll ignore everyone else's. I'm \(Core.Character.name).")
         } catch {
             enrolSamples = []; enrolCount = 0
@@ -168,52 +185,65 @@ final class Assistant {
     // MARK: Hearing
 
     func handle(_ heard: Heard) async {
-        if isEnrolling { return await enrol(heard) }
-        guard let gate = gate?.adjusted(by: Float(strictness) * 0.07) else { return }
-        let print = await prints.read(heard.samples), seconds = Double(heard.samples.count) / 16_000
-        if let noteSession {
-            // Whoever is clearly someone else is dropped; a mumbled or very short sentence is kept.
-            if let print, !gate.mayBeOwner(print, seconds: seconds) { ignoredVoices += 1; return }
-            let command = WakePhrase.command(in: heard.text)
-            if Router.isEndOfNote(heard.text) || command.map(Router.endsNoteWhenNamed) == true {
-                return await finishNote()
-            }
-            if command == nil {
-                if remember(.init(kind: .note, text: heard.text, session: noteSession)) { noteLength = (noteLength ?? 0) + 1 } else {
-                    endNote()
-                    await speak("I've had to stop. I couldn't save that last part; the phone may be out of space.")
-                }
-                return
-            }
+        if heard.isNoteButton {
+            pressing = false
+            if noteSession == nil { await speak(beginNote()) } else { await finishNote() }
+            return
         }
-        guard let print, gate.isOwner(print, seconds: seconds) else {
-            // Someone else, or too short to tell. The words and the sound are dropped here.
+        if isEnrolling { return await enrol(heard) }
+        let print = await prints.read(heard.samples), seconds = Double(heard.samples.count) / 16_000
+        guard wanted, let gate = gate?.adjusted(by: Float(strictness) * 0.07) else { return }
+        let isOwner = print.map { gate.isOwner($0, seconds: seconds) } ?? false
+        let takingNote = noteSession != nil
+        let steps = Listener.plan(heard.text, inConversation: followUp.contains(heard.began), takingNote: takingNote)
+        // In a note, whoever is clearly someone else is dropped, but a mumbled or very short sentence is kept.
+        // Otherwise anyone but the owner, or too short to tell, is dropped here, words and sound.
+        guard isOwner || (takingNote && print.map { gate.mayBeOwner($0, seconds: seconds) } ?? true) else {
             ignoredVoices += 1
-            if WakePhrase.command(in: heard.text) != nil {
-                hint = print == nil ? "That was too short for me to be sure it was you." : "I heard my name, but it didn't sound like you."
-            }
+            let addressed = steps.contains { if case .request(_, true) = $0 { true } else { false } }
+            if addressed { hint = print == nil ? "That was too short for me to be sure it was you." : "I heard my name, but it didn't sound like you." }
             return
         }
         hint = nil
-        let inConversation = Date.now < followUpUntil
-        guard let request = WakePhrase.command(in: heard.text) ?? (inConversation ? heard.text : nil) else {
-            if learns, heard.text.split(separator: " ").count >= 4 { remember(.init(kind: .heard, text: heard.text)) }
+        for step in steps {
+            guard wanted else { return }
+            switch step {
+            case .endNote: await finishNote()
+            case .line(let text): await keep(text)
+            case .request(let request, let named):
+                guard isOwner else { hint = "I heard my name, but it didn't sound like you."; continue }
+                await respond(to: request, named: named)
+            }
+        }
+    }
+
+    private func keep(_ text: String) async {
+        guard let noteSession else {
+            if learns, text.split(separator: " ").count >= 4 { remember(.init(kind: .heard, text: text)) }
             return
         }
+        if remember(.init(kind: .note, text: text, session: noteSession)) { noteLength = (noteLength ?? 0) + 1 } else {
+            endNote()
+            await speak("I've had to stop. I couldn't save that last part; the phone may be out of space.")
+        }
+    }
+
+    private func respond(to request: String, named: Bool) async {
         lastHeard = request
         lastSource = nil
         state = .thinking
-        let reply = await answer(request)
+        let reply = await answer(request, named: named)
         guard wanted else { return }
         if let reply { await speak(reply) } else { state = .listening }
     }
 
     private func endNote() { noteSession = nil; noteLength = nil }
 
-    private func answer(_ request: String) async -> String? {
+    private func answer(_ request: String, named: Bool) async -> String? {
         if let question, Date.now < questionUntil {
             self.question = nil
-            switch (question, yesOrNo(request)) {
+            let agreed = if case .forget = question { yesOrNo(request, forgetting: true) } else { yesOrNo(request) }
+            switch (question, agreed) {
             case (.forget(let ids), true?):
                 do { try memory?.remove(ids: ids); memoryVersion += 1; return "Forgotten." } catch { return "I couldn't erase that. Try from the memory screen." }
             case (.goOnline(let q), true?): return await online(q)
@@ -226,15 +256,15 @@ final class Assistant {
         questionUntil = .now + 45
         switch Router.route(request) {
         case .greet: return ["Yes?", "I'm here.", "Go ahead."].randomElement()
-        case .dismiss: followUpUntil = .distantPast; return nil
+        case .dismiss: followUp = .distantPast ... .distantPast; return nil
         case .answer(let text): return text
         case .remember(let text):
             return remember(.init(kind: .fact, text: text)) ? "Noted." : "I couldn't save that. The phone may be out of space."
         case .forget(let text):
-            let found = memory?.search(text, limit: 5) ?? []
+            let found = memory?.about(text) ?? []
             guard let first = found.first else { return "I have nothing about that." }
             question = .forget(Set(found.map(\.id)))
-            return found.count == 1 ? "You told me: \(first.text). To forget it, say: yes, go ahead." : "I have \(found.count) memories about that, including: \(first.text). To forget them all, say: yes, go ahead."
+            return found.count == 1 ? "You told me: \(first.text). To forget it, say: yes, go ahead." : "I have \(found.count) memories about that: \(found.prefix(3).map(\.text).joined(separator: "; "))\(found.count > 3 ? "; and \(found.count - 3) more" : ""). To forget them all, say: yes, go ahead."
         case .startNote:
             return beginNote()
         case .endNote: return "I'm not taking a note at the moment."
@@ -246,19 +276,26 @@ final class Assistant {
             let people = memory?.people().prefix(5) ?? []
             guard !people.isEmpty else { return "You haven't introduced me to anyone yet." }
             return "I know of " + people.map { p in p.relation.map { "\(p.name), your \($0)" } ?? p.name }.formatted(.list(type: .and)) + "."
-        case .online(let q): return await online(q)
+        case .online(let q):
+            // Without the name it may not have been meant for the assistant, so check before anything leaves the phone.
+            guard named || Router.namesTheInternet(request) || !allowOnline || Keychain.claudeKey == nil else { return askToGoOnline(q) }
+            return await online(q)
         case .think(let q):
             let found = memory?.recall(q, related: Thesaurus.related(to: q)) ?? []
             let reply = await think(q, found, memory?.notes.filter { $0.kind == .talk }.suffix(4) ?? [])
             guard !Core.Character.wantsOnline(reply) else {
                 guard allowOnline, Keychain.claudeKey != nil else { return "That's beyond what I can work out offline." }
-                question = .goOnline(q)
-                return "I'd need to go online for that. Only your question would be sent. If that's all right, say: yes, go ahead."
+                return askToGoOnline(q)
             }
             lastSource = found.first
             remember(.init(kind: .talk, text: q, reply: reply))
             return reply
         }
+    }
+
+    private func askToGoOnline(_ q: String) -> String {
+        question = .goOnline(q)
+        return "I'd need to go online for that. Only your question would be sent. If that's all right, say: yes, go ahead."
     }
 
     private func online(_ q: String) async -> String {
@@ -278,7 +315,7 @@ final class Assistant {
         await voice.say(text, as: voiceChoice)
         try? await Task.sleep(for: .milliseconds(250))
         ears.tap?.setMuted(false)
-        followUpUntil = .now + 12
+        followUp = .now ... .now + (question == nil ? 8 : 20)
         guard wanted else { return }
         state = .listening
         if !ears.isRunning { restartSoon("microphone stopped while speaking") }
@@ -319,7 +356,9 @@ final class Assistant {
                 guard let self else { return }
                 let place = UIApplication.shared.applicationState == .active ? "front" : "background"
                 Store.log("alive \(place) engine=\(self.ears.isRunning) battery=\(Int(UIDevice.current.batteryLevel * 100))%")
-                if self.ears.isRunning, self.useMicrophone { Watchdog.alive() }
+                let stuck = self.ears.seemsStuck && self.lastUnstick < .now - 600 && self.state == .listening
+                if self.ears.isRunning, self.useMicrophone, !stuck { Watchdog.alive() }
+                if stuck { self.lastUnstick = .now; await self.restart("no words for a while") }
                 if self.wanted, !self.ears.isRunning, self.state != .speaking { await self.restart("engine had stopped") }
                 try? await Task.sleep(for: .seconds(60))
             }
@@ -334,8 +373,13 @@ final class Assistant {
     private func restart(_ why: String) async {
         guard wanted, !starting else { return }
         Store.log("restarting: \(why)")
+        // Something that keeps failing straight away is tried less and less often, up to once a minute.
+        quickFailures = lastStart > .now - 20 ? quickFailures + 1 : 0
+        if quickFailures > 1 { try? await Task.sleep(for: .seconds(min(60, 1 << min(quickFailures, 6)))) }
         loop?.cancel()
         await ears.stop()
+        // Stop may have been pressed meanwhile, and starting again would turn the microphone back on.
+        guard wanted, !starting else { return }
         await start()
     }
 
@@ -344,6 +388,12 @@ final class Assistant {
         Task { [weak self] in
             for await note in center.notifications(named: AVAudioSession.interruptionNotification).map({ $0.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt }) {
                 if note == AVAudioSession.InterruptionType.ended.rawValue { await self?.restart("call or other sound ended") } else { Store.log("interrupted") }
+            }
+        }
+        Task { [weak self] in
+            for await _ in center.notifications(named: AVAudioSession.mediaServicesWereResetNotification).map({ _ in () }) {
+                self?.voice.rebuild()
+                await self?.restart("iOS reset its audio")
             }
         }
         Task { [weak self] in

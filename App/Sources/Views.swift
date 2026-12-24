@@ -26,6 +26,7 @@ struct RootView: View {
 
 struct HomeView: View {
     @Environment(Assistant.self) private var assistant
+    @Environment(\.scenePhase) private var phase
     @State private var screen: Screen?
     enum Screen: String, Identifiable { case memory, settings; var id: String { rawValue } }
 
@@ -53,7 +54,7 @@ struct HomeView: View {
                 .scrollBounceBehavior(.basedOnSize)
             }
             if assistant.isOn, assistant.state == .listening {
-                BigButton(title: assistant.noteLength == nil ? "Take a note" : "End note", filled: assistant.noteLength != nil) { await assistant.toggleNote() }
+                BigButton(title: assistant.noteLength == nil ? "Take a note" : "End note", filled: assistant.noteLength != nil) { await assistant.pressNote() }
             }
             if case .problem = assistant.state {
                 BigButton(title: "Open iPhone Settings", filled: false) { if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) } }
@@ -65,7 +66,10 @@ struct HomeView: View {
         .padding(.horizontal, 24).padding(.vertical, 12)
         .sheet(item: $screen) { s in
             NavigationStack { if s == .memory { MemoryView() } else { SettingsView() } }.preferredColorScheme(.dark)
+                // Hidden in the app switcher, and closed on leaving, so Face ID is asked for each time.
+                .overlay { if phase != .active { Color.ink.ignoresSafeArea() } }
         }
+        .onChange(of: phase) { if phase == .background { screen = nil } }
     }
 
     private var quiet: Bool { assistant.state == .listening && assistant.noteLength == nil && assistant.lastReply.isEmpty && assistant.hint == nil }

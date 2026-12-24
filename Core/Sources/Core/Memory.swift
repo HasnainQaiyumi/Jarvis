@@ -47,6 +47,10 @@ public final class Memory {
     public private(set) var notes: [Note] = []
     private let file: URL
     private var index: [[String]] = []
+    /// Every word said, how often and when last, and who has been introduced. Kept up to date as
+    /// memories arrive, so years of them don't slow the app down.
+    private var spoken: [String: (count: Int, last: Date)] = [:]
+    private var introduced: [String: (name: String, relation: String)] = [:]
 
     public init(file: URL) throws {
         self.file = file
@@ -85,7 +89,7 @@ public final class Memory {
         var data = Data()
         for note in kept { data.append(try JSONEncoder().encode(note)); data.append(UInt8(ascii: "\n")) }
         try data.write(to: file, options: .atomic)
-        notes = []; index = []
+        notes = []; index = []; spoken = [:]; introduced = [:]
         kept.forEach(insert)
     }
 
@@ -109,11 +113,21 @@ public final class Memory {
         ranked(query, related: related, within: nil, now: now).prefix(limit).map { notes[$0] }
     }
 
+    /// What "forget about X" would erase: memories holding every word of X. If none do, only the closest one.
+    public func about(_ topic: String) -> [Note] {
+        let wanted = Set(Self.words(topic)).subtracting(Self.asking)
+        guard !wanted.isEmpty else { return [] }
+        let all = notes.indices.filter { wanted.isSubset(of: index[$0]) }.map { notes[$0] }
+        return all.isEmpty ? search(topic, limit: 1) : all
+    }
+
     /// What the owner said about something, with the sentences either side, because the detail asked
     /// for is often in the sentence after the one that matches. Understands "yesterday" and the like.
     public func recall(_ query: String, related: Set<String> = [], limit: Int = 5, now: Date = .now, calendar: Calendar = .current) -> [Recollection] {
         let when = When.find(in: query, now: now, calendar: calendar)
         var hits = ranked(when?.rest ?? query, related: related, within: when?.range, now: now)
+        // "Today" may be when it happens, not when it was said: "what time is the dentist today?"
+        if hits.isEmpty, when != nil { hits = ranked(query, related: related, within: nil, now: now) }
         // "What did I say yesterday?" has no topic, so everything from then counts, in order.
         if hits.isEmpty, let when, Self.words(when.rest).allSatisfy(Self.asking.contains) {
             hits = notes.indices.filter { when.range.contains(notes[$0].date) && notes[$0].kind != .talk }
@@ -173,27 +187,22 @@ public final class Memory {
     static let asking: Set<String> = Set("talk mention note told tell said spoke happen anything something everything exact exactly detail thing".split(separator: " ").map { stem(String($0)) })
 
     public func people() -> [Person] {
-        var found: [String: Person] = [:]
-        for note in notes {
-            for (name, relation) in Self.introductions(note.text) {
-                var p = found[name.lowercased()] ?? Person(name: name, relation: nil, mentions: 0, lastMentioned: note.date)
-                p.relation = relation
-                found[name.lowercased()] = p
-            }
+        introduced.map { key, who in
+            Person(name: who.name, relation: who.relation, mentions: spoken[key]?.count ?? 0, lastMentioned: spoken[key]?.last ?? .distantPast)
         }
-        for note in notes {
-            let words = Set(note.text.lowercased().split { !$0.isLetter }.map(String.init))
-            for key in found.keys where words.contains(key) {
-                found[key]!.mentions += 1
-                found[key]!.lastMentioned = max(found[key]!.lastMentioned, note.date)
-            }
-        }
-        return found.values.sorted { $0.mentions == $1.mentions ? $0.name < $1.name : $0.mentions > $1.mentions }
+        .sorted { $0.mentions == $1.mentions ? $0.name < $1.name : $0.mentions > $1.mentions }
     }
 
     private func insert(_ note: Note) {
         notes.append(note)
         index.append(Self.words(note.text))
+        for w in Set(note.text.lowercased().split { !$0.isLetter }.map(String.init)) {
+            let before = spoken[w]
+            spoken[w] = ((before?.count ?? 0) + 1, max(before?.last ?? .distantPast, note.date))
+        }
+        for (name, relation) in Self.introductions(note.text) {
+            introduced[name.lowercased()] = (introduced[name.lowercased()]?.name ?? name, relation)
+        }
     }
 
     static let relations =
@@ -201,12 +210,15 @@ public final class Memory {
 
     /// "my sister Sara", "Sara is my sister", "my sister's name is Sara"
     static func introductions(_ text: String) -> [(String, String)] {
-        let name = #"(\p{Lu}[\p{L}'-]+)"#
+        guard text.contains("my ") || text.contains("My ") else { return [] }
         var out: [(String, String)] = []
-        if let m = match(text, #"\b[Mm]y (?:\w+ )?(\#(relations))(?:'s name is| is called| is named|,)? \#(name)"#) { out.append((m[2], m[1])) }
-        if let m = match(text, #"\#(name) is my (?:\w+ )?(\#(relations))\b"#) { out.append((m[1], m[2])) }
+        if let m = mine.flatMap({ match(text, $0) }) { out.append((m[2], m[1])) }
+        if let m = theirs.flatMap({ match(text, $0) }) { out.append((m[1], m[2])) }
         return out
     }
+    private static let name = #"(\p{Lu}[\p{L}'-]+)"#
+    private static let mine = try? NSRegularExpression(pattern: #"\b[Mm]y (?:\w+ )?(\#(relations))(?:'s name is| is called| is named|,)? \#(name)"#)
+    private static let theirs = try? NSRegularExpression(pattern: #"\#(name) is my (?:\w+ )?(\#(relations))\b"#)
 
     static let common: Set<String> = Set(
         "a an and are as at be been but by can did do does for from had has have he her him his how i if in is it its me my of on or our she so that the their them they this to was we were what when where which who will with you your about tell remember know said say please would could should there then just not no yes am".split(separator: " ").map(String.init))

@@ -34,7 +34,21 @@ public enum Money {
         return start * g + monthly * (g - 1) / r
     }
 
+    /// A plain result, keeping small ones: 1 divided by 300 is not nothing.
+    public static func number(_ x: Double) -> String {
+        guard x != 0, abs(x) < 1 else { return say(x) }
+        return abs(x) < 0.0001 ? "almost nothing" : "\(abs(x * 10_000 - (x * 10_000).rounded()) > 1e-6 ? "about " : "")\(trimmed(x, 4))"
+    }
+    /// Every digit that matters, for sums that feed into another sum.
+    public static func full(_ x: Double) -> String { x.isFinite && abs(x) < 1e15 ? trimmed(x, 8) : "too large" }
+    private static func trimmed(_ x: Double, _ places: Int) -> String {
+        var s = String(format: "%.\(places)f", x)
+        while s.contains("."), let c = s.last, c == "0" || c == "." { s.removeLast(); if c == "." { break } }
+        return s
+    }
+
     public static func say(_ x: Double) -> String {
+        guard x.isFinite, abs(x) < 1e15 else { return "more than I can sensibly say" }
         let c = cents(abs(x)), whole = Int(c), part = Int(((c - Double(whole)) * 100).rounded())
         var digits = String(whole), out = ""
         while digits.count > 3 { out = "," + digits.suffix(3) + out; digits.removeLast(3) }
@@ -63,10 +77,13 @@ public enum MoneyQuestion {
         t = sub(t, #"(\d),(?=\d{3})"#, "$1")
         t = sub(t, #"[$£€]|\b(dollars?|pounds?|euros?|dirhams?|rupees?|aed|usd|gbp|inr)\b"#, "")
         t = sub(t, #"\bper ?cent\b"#, "%")
+        for (part, decimal) in [("1/2|½|and a half", "5"), ("1/4|¼|and a quarter", "25"), ("3/4|¾|and three quarters", "75")] {
+            t = sub(t, #"\b(\d+) ?(?:\#(part))(?![\d/])"#, "$1.\(decimal)")
+        }
         t = sub(t, #"(\d)\s+%"#, "$1%")
         t = sub(t, #"\b(an?|per|each|every) month\b"#, "monthly")
         for (word, zeros) in [("k|thousand|grand", 1_000.0), ("m|million", 1_000_000.0)] {
-            while let m = match(t, #"\b\#(n) ?(?:\#(word))\b"#), let v = Double(m[1]) {
+            while let m = match(t, #"\b\#(n) ?(?:\#(word))\b"#), let v = Double(m[1]), v < 1e9 {
                 t = t.replacingOccurrences(of: m[0], with: plain(v * zeros))
             }
         }
@@ -75,18 +92,27 @@ public enum MoneyQuestion {
 
     static func split(_ t: String) -> String? {
         guard let m = match(t, #"\b(?:split|divide|share) \#(n) (?:between|among|amongst|by|with) (\d+)\b"#),
-            let total = Double(m[1]), let people = Int(m[2]), people > 0, t.contains("split") || t.contains("share")
+            let total = Double(m[1]), let people = Int(m[2]), people > 0, t.contains("split") || t.contains("share"), count(t) == 2
         else { return nil }
         return "That's \(Money.say(total / Double(people))) each."
     }
 
-    static func loan(_ t: String) -> String? {
-        guard match(t, #"\b(loan|mortgage|borrow|finance)\b"#) != nil, let rate = rate(t), let months = months(t) else { return nil }
+    static func loan(_ question: String) -> String? {
+        var t = question, down = 0.0, downShare = 0.0
+        // "a 500,000 house with 20% down"
+        if let m = match(t, #"\b(?:with |and |after )?(?:an? )?(?:\#(n)(%?) (?:down|deposit)|deposit of \#(n)(%?))\b"#), let v = Double(m[1] + m[3]) {
+            if m[2] + m[4] == "%" { downShare = v / 100 } else { down = v }
+            t = t.replacingOccurrences(of: m[0], with: " ")
+        }
+        guard isSimple(t), match(t, #"\b(loan|mortgage|borrow|finance)\b"#) != nil, let rate = rate(t), let months = months(t) else { return nil }
         let extra = match(t, #"\b(?:extra \#(n)|\#(n) (?:extra|more))\b"#).flatMap { Double($0[1].isEmpty ? $0[2] : $0[1]) }
-        guard let principal = amounts(t).filter({ $0 != extra }).max(),
+        // Anything it can't place means it hasn't understood the question, so it must not guess.
+        let sums = amounts(t).filter { $0 != extra }
+        if let m = match(t, #"\#(n) monthly"#), Double(m[1]) != extra { return nil }
+        guard sums.count == 1, downShare < 1, let principal = sums.first.map({ $0 * (1 - downShare) - down }),
             let pay = Money.loanPayment(principal: principal, yearlyRate: rate, months: months)
         else { return nil }
-        var out = "The payment is \(Money.say(pay)) a month, with \(Money.say(pay * Double(months) - principal)) interest in total."
+        var out = (principal == sums[0] ? "The" : "Borrowing \(Money.say(principal)), the") + " payment is \(Money.say(pay)) a month, with \(Money.say(pay * Double(months) - principal)) interest in total."
         if let extra, let base = Money.payoff(principal: principal, yearlyRate: rate, payment: pay),
             let fast = Money.payoff(principal: principal, yearlyRate: rate, payment: pay + extra), base.months > fast.months
         {
@@ -95,11 +121,18 @@ public enum MoneyQuestion {
         return out
     }
 
+    /// One rate, monthly amounts, no leftover fractions.
+    static func isSimple(_ t: String) -> Bool {
+        t.filter { $0 == "%" }.count <= 1 && match(t, #"\d/\d"#) == nil
+            && match(t, #"\b(week|weekly|weeks|fortnight|fortnightly|daily|quarterly)\b|\b(a|per|each|every) day\b|\d (a|per|each|every) year"#) == nil
+    }
+    static func count(_ t: String) -> Int { t.split { !$0.isNumber && $0 != "." }.filter { $0.contains(where: \.isNumber) }.count }
+
     static func savings(_ t: String) -> String? {
-        guard match(t, #"\b(save|saving|savings|invest|investing|put away|set aside)\b"#) != nil, let months = months(t) else { return nil }
+        guard isSimple(t), match(t, #"\b(save|saving|savings|invest|investing|put away|set aside)\b"#) != nil, let months = months(t) else { return nil }
         let monthly = match(t, #"\#(n) monthly"#).flatMap { Double($0[1]) } ?? 0
-        let start = match(t, #"\b(?:start(?:ing)? with|already have|invest) \#(n)(?! monthly|\d|%|\.)"#).flatMap { Double($0[1]) } ?? 0
-        guard monthly + start > 0,
+        let start = match(t, #"\b(?:start(?:ing)? with|have|got|invest|put in) \#(n)(?! monthly|\d|%|\.)"#).flatMap { Double($0[1]) } ?? 0
+        guard monthly + start > 0, amounts(t).sorted() == [monthly, start].filter({ $0 > 0 }).sorted(),
             let total = Money.savings(start: start, monthly: monthly, yearlyRate: rate(t) ?? 0, months: months)
         else { return nil }
         let paidIn = start + monthly * Double(months), growth = total - paidIn
@@ -108,6 +141,7 @@ public enum MoneyQuestion {
     }
 
     static func percent(_ t: String) -> String? {
+        guard count(t) == 2 else { return nil }
         if let m = match(t, #"\#(n)% of \#(n)"#), let p = Double(m[1]), let x = Double(m[2]) { return "That's \(Money.say(x * p / 100))." }
         if let m = match(t, #"\#(n)% off (?:of )?\#(n)"#), let p = Double(m[1]), let x = Double(m[2]) { return "That's \(Money.say(x * (1 - p / 100)))." }
         if let m = match(t, #"add \#(n)% to \#(n)"#), let p = Double(m[1]), let x = Double(m[2]) { return "That's \(Money.say(x * (1 + p / 100)))." }
@@ -122,10 +156,10 @@ public enum MoneyQuestion {
         let q = #"^(?:what's |what is |whats |calculate |how much is )?\#(n) ?(plus|\+|minus|-|times|x|×|\*|multiplied by|divided by|over|/|÷) ?\#(n)\??\.?$"#
         guard let m = match(t.trimmingCharacters(in: .whitespaces), q), let a = Double(m[1]), let b = Double(m[3]) else { return nil }
         switch m[2] {
-        case "plus", "+": return "That's \(Money.say(a + b))."
-        case "minus", "-": return "That's \(Money.say(a - b))."
-        case "divided by", "over", "/", "÷": return b == 0 ? "You can't divide by zero, I'm afraid." : "That's \(Money.say(a / b))."
-        default: return "That's \(Money.say(a * b))."
+        case "plus", "+": return "That's \(Money.number(a + b))."
+        case "minus", "-": return "That's \(Money.number(a - b))."
+        case "divided by", "over", "/", "÷": return b == 0 ? "You can't divide by zero, I'm afraid." : "That's \(Money.number(a / b))."
+        default: return "That's \(Money.number(a * b))."
         }
     }
 
@@ -152,9 +186,10 @@ public enum MoneyQuestion {
 }
 
 func match(_ s: String, _ pattern: String, options: NSRegularExpression.Options = []) -> [String]? {
-    guard let r = try? NSRegularExpression(pattern: pattern, options: options),
-        let m = r.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
-    else { return nil }
+    (try? NSRegularExpression(pattern: pattern, options: options)).flatMap { match(s, $0) }
+}
+func match(_ s: String, _ r: NSRegularExpression) -> [String]? {
+    guard let m = r.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) else { return nil }
     return (0..<m.numberOfRanges).map { Range(m.range(at: $0), in: s).map { String(s[$0]) } ?? "" }
 }
 

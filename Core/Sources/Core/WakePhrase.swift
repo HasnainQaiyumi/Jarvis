@@ -8,11 +8,12 @@ public enum WakePhrase {
 
     /// How requests begin.
     private static let requests: Set<String> = Set(
-        "what what's whats who who's when where where's how why which take make start read remember forget tell note end endnote endnotes stop can could would is are do does did ask look calculate split".split(separator: " ").map(String.init))
+        "what what's whats who who's when where where's how why which take make start read remember forget tell note end endnote endnotes stop can could would is are do does did ask look calculate split please thanks thank explain give find search".split(separator: " ").map(String.init))
 
     /// The request with the name removed, or nil when the assistant was not addressed.
     /// Returns an empty string when only the name was said.
-    public static func command(in sentence: String) -> String? {
+    /// `strict` accepts only the name itself, for use inside a note, where a wrong guess would lose the owner's words.
+    public static func command(in sentence: String, strict: Bool = false) -> String? {
         let words = sentence.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return nil }
         let bare = words.map { $0.lowercased().trimmingCharacters(in: .punctuationCharacters) }
@@ -25,7 +26,7 @@ public enum WakePhrase {
         }
         // The name misheard: "All then, what's the time?"
         let skip = bare.first.map(openers.contains) == true ? 1 : 0
-        for length in [2, 1] where bare.count > skip + length {
+        for length in [2, 1] where !strict && bare.count > skip + length {
             let start = bare[skip..<(skip + length)].joined(separator: " ")
             let known = length == 2 ? Character.heardAsPair : Character.heardAsLoosely
             if known.contains(start), requests.contains(bare[skip + length]) { return tidy(words[(skip + length)...]) }

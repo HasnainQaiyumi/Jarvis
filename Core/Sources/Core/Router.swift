@@ -46,6 +46,11 @@ public enum Router {
         return .think(text)
     }
 
+    /// The owner asked for the internet in so many words, so there is no need to check.
+    public static func namesTheInternet(_ s: String) -> Bool {
+        match(s, #"^(?:please )?(?:ask claude|ask the internet|go online|search the web|search online|look up|google)\b"#, options: .caseInsensitive) != nil
+    }
+
     /// Only a whole sentence ends a note, so "I need to end my notes with a joke" stays in the note.
     public static func isEndOfNote(_ s: String) -> Bool {
         let t = s.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
@@ -61,6 +66,8 @@ public enum Router {
     /// Things a phone cannot know by itself. Questions about the owner's own life always stay on the phone.
     static func needsInternet(_ t: String) -> Bool {
         if match(t, #"\b(i|me|my|mine|we|our|us)\b"#) != nil { return false }
+        // "What did the plumber say about the price of tiles?" is about something remembered.
+        if match(t, #"\b(did|said|told|mentioned|remember)\b"#) != nil { return false }
         return match(t, #"\b(weather|forecast|temperature|news|headlines|latest|right now|today's|current(ly)?|live score|the score|stock|share price|price of|exchange rate|bitcoin|gold price|traffic|flight status|opening hours|who won|release date)\b"#) != nil
     }
 
@@ -73,12 +80,15 @@ public enum Router {
 }
 
 /// Reads the answer to a yes-or-no question the assistant just asked. Unclear means nil, and nil means no action.
-public func yesOrNo(_ s: String) -> Bool? {
+/// "Forget it" agrees to forgetting something, but turns down anything else.
+public func yesOrNo(_ s: String, forgetting: Bool = false) -> Bool? {
     let t = s.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
     if match(t, #"^(no|nope|don't|do not|cancel|stop|never ?mind|leave it|not now)\b"#) != nil { return false }
+    let forget = "forget it|forget them|forget them all|forget that"
+    if !forgetting, match(t, "^(\(forget))$") != nil { return false }
     // The whole reply must agree: "okay, what's the weather" is not a yes.
-    let yes = "yes|yeah|yep|sure|please|please do|do it|do that|go ahead|go on|go for it|of course|okay|ok|that's fine|that's all right|forget it|forget them|forget them all"
-    if match(t, "^(\(yes))([, ]+(\(yes)))*$") != nil { return true }
+    let yes = "yes|yeah|yep|sure|please|please do|do it|do that|go ahead|go on|go for it|of course|okay|ok|that's fine|that's all right" + (forgetting ? "|" + forget : "")
+    if match(t, "^(\(yes))([,.! ]+(\(yes)))*$") != nil { return true }
     return nil
 }
 
